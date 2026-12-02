@@ -4,6 +4,9 @@ import { Section } from './Section';
 import { persister } from '@/data/persist/persist';
 import { store } from '@/data/store';
 import { scheduler } from '@/data/scheduler';
+import { clearAliasCache } from '@/lib/aliasCache';
+import { clearRelayCache } from '@/lib/relayCache';
+import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { Button } from '@/components/ui/button';
 
 /** Cache settings: what's on disk and in memory, and the one button that
@@ -11,12 +14,18 @@ import { Button } from '@/components/ui/button';
 export const CacheSection = () => {
   const [state, setState] = useState<'idle' | 'clearing' | 'cleared'>('idle');
   const counts = store.summary();
+  const { user } = useCurrentUser();
+  const pubkey = user?.pubkey;
 
   const clear = async () => {
     setState('clearing');
     await persister.wipe();
     store.clear();
     scheduler.invalidate();
+    if (pubkey) {
+      clearRelayCache(pubkey);
+      clearAliasCache(pubkey);
+    }
     setState('cleared');
   };
 

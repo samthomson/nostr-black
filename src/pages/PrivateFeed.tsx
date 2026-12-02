@@ -28,6 +28,7 @@ const PrivateFeedBody = () => {
   // ciphertext was derived under.
   const stagedRef = useRef<{ rumor: Rumor; replyCek: Uint8Array; media: readonly StagedImage[] } | null>(null);
 
+
   // The router's gate guarantees a user here.
   if (!sk) {
     return (
@@ -135,13 +136,12 @@ const PrivateFeedBody = () => {
           open={false}
           pending={pending}
           onReply={reply}
-          onReact={(note, target, emoji) => react(note, target, item.conversation, emoji)}
+          onReact={react}
           onEdit={edit}
           onEditReply={editReply}
           onDelete={remove}
         />
       ))}
-
       {!pending && connectedPeers.length > 0 && posts.length === 0 && empty(
         'no private notes yet — start the first one above',
       )}

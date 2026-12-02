@@ -1,3 +1,4 @@
+import type { NostrEvent } from '@nostrify/nostrify';
 import { store as appStore, type EventStore } from '@/data/store';
 import { FEED_KINDS } from '@/data/feed/spec';
 import { getCodec, type PersistedRecord } from './codec';
@@ -32,6 +33,10 @@ const FLUSH_COUNT = 24;
 const EVENT_WINDOW = 200;
 /** Kind 7 / 9735 / 1111 etc. — must not steal slots from the feed window. */
 const ENGAGEMENT_WINDOW = 1000;
+/** Regular events kept on disk; everything older is dropped at boot.
+ * Profiles and relay lists (the replaceable/addressable stores) are never
+ * evicted — small, and the highest value per byte for cold start. */
+const EVENTS_DISK_KEEP = 4_000;
 const SEQ = 'seq';
 const FEED_KIND = new Set(FEED_KINDS);
 
@@ -49,6 +54,8 @@ export interface PersisterOpts {
   flushCount?: number;
   eventWindow?: number;
   engagementWindow?: number;
+  /** Regular events kept on disk. Boot eviction drops older rows; tests shrink this. */
+  diskKeep?: number;
 }
 
 export const createPersister = (target: EventStore, opts: PersisterOpts = {}): Persister => {
@@ -56,6 +63,7 @@ export const createPersister = (target: EventStore, opts: PersisterOpts = {}): P
   const flushCount = opts.flushCount ?? FLUSH_COUNT;
   const eventWindow = opts.eventWindow ?? EVENT_WINDOW;
   const engagementWindow = opts.engagementWindow ?? ENGAGEMENT_WINDOW;
+  const diskKeep = opts.diskKeep ?? EVENTS_DISK_KEEP;
 
   const dirty = new Set<string>();
   const readyListeners = new Set<() => void>();
@@ -84,7 +92,7 @@ export const createPersister = (target: EventStore, opts: PersisterOpts = {}): P
     }, flushMs);
   };
 
-  const onIngest = (keys: readonly string[]): void => {
+  const onIngest = (keys: readonly string[], _events: readonly NostrEvent[]): void => {
     for (const key of keys) dirty.add(key);
     schedule();
   };
@@ -114,19 +122,51 @@ export const createPersister = (target: EventStore, opts: PersisterOpts = {}): P
 
   const loadEventsWindow = async (): Promise<PersistedRecord[]> => {
     const db = await database();
-    const rows = await db.getAllFromIndex(EVENTS, 'seq');
+    const tx = db.transaction(EVENTS);
+    const index = tx.store.index('seq');
     const feed: PersistedRecord[] = [];
     const rest: PersistedRecord[] = [];
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
+    let cursor = await index.openCursor(null, 'prev');
+    while (cursor) {
       if (feed.length >= eventWindow && rest.length >= engagementWindow) break;
-      const record = await decodeRow(rows[i]);
+      // Pipelined continue() keeps the transaction alive only across a
+      // microtask codec await (identity today). A real WebCrypto codec
+      // resolves in a macrotask: the pending continue() succeeds while the
+      // loop is still parked on decode, no successor request is issued, the
+      // transaction commits, and the next continue() throws. When the codec
+      // goes real, windowing must move out of the transaction (the kind
+      // lives inside the encrypted body, so kind-blind collection plus
+      // post-transaction decode, or per-class stores).
+      const advance = cursor.continue();
+      const record = await decodeRow(cursor.value);
       if (FEED_KIND.has(record.event.kind)) {
         if (feed.length < eventWindow) feed.push(record);
       } else if (rest.length < engagementWindow) {
         rest.push(record);
       }
+      cursor = await advance;
     }
     return [...feed, ...rest];
+  };
+
+  /** Boot-time cache bound: the events store only ever grows during a
+   * session, so this is where rows leave. `seq` is insertion order and
+   * the only cleartext column — the eviction decision reads nothing
+   * about authors or timestamps. */
+  const evictOldEvents = async (): Promise<void> => {
+    const db = await database();
+    const evict = (await db.count(EVENTS)) - diskKeep;
+    if (evict <= 0) return;
+    const tx = db.transaction(EVENTS, 'readwrite');
+    const index = tx.store.index('seq');
+    let cursor = await index.openCursor();
+    let remaining = evict;
+    while (cursor && remaining > 0) {
+      await cursor.delete();
+      remaining -= 1;
+      cursor = await cursor.continue();
+    }
+    await tx.done;
   };
 
   const hydrate = async (): Promise<void> => {
@@ -136,6 +176,7 @@ export const createPersister = (target: EventStore, opts: PersisterOpts = {}): P
       loadEventsWindow(),
     ]);
     target.restore([...replaceable, ...addressable, ...events]);
+    await evictOldEvents();
   };
 
   const flush = async (): Promise<void> => {

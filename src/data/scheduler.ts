@@ -336,6 +336,15 @@ export const createScheduler = (
   const LANE_DEADLINE_MS = 15_000;
 
 
+  /** Which relays answered inside the lane deadline and which hung past
+   * it. A hang past the deadline is an incomplete answer — the ingest
+   * that lands late still counts, but the batch must not treat silence
+   * as a verdict. */
+  interface GroupOutcome {
+    answered: readonly string[];
+    timedOut: readonly string[];
+  }
+
   /** One REQ per relay per chunk, ingested under the relay it came from.
    * The returned promise resolves when all jobs finish OR the lane
    * deadline passes — a relay that hangs (stalled circuit, silent
@@ -346,11 +355,14 @@ export const createScheduler = (
     groups: Groups,
     filterOf: (subjects: string[]) => NostrFilter,
     size: number = MAX_AUTHORS,
-  ): Promise<void> => {
+  ): Promise<GroupOutcome> => {
     const jobs: Promise<void>[] = [];
+    const slicesOf = new Map<string, number>();
+    const finished = new Map<string, number>();
 
     for (const [url, subjects] of groups) {
       for (const slice of chunk([...subjects], size)) {
+        slicesOf.set(url, (slicesOf.get(url) ?? 0) + 1);
         jobs.push((async () => {
           const release = await limiter.acquire(lane);
           try {
@@ -358,11 +370,48 @@ export const createScheduler = (
           } finally {
             release();
           }
+          finished.set(url, (finished.get(url) ?? 0) + 1);
         })());
       }
     }
 
     await Promise.race([Promise.all(jobs), sleep(LANE_DEADLINE_MS)]);
+    // A relay only counts as answered when every one of its slices came
+    // back — one chunk replying while a sibling hangs is still an
+    // incomplete answer for the hung slice's subjects.
+    const answered = [...groups.keys()].filter((url) => finished.get(url) === slicesOf.get(url));
+    const timedOut = [...groups.keys()].filter((url) => !answered.includes(url));
+    return { answered, timedOut };
+  };
+
+  /** A timed-out relay leaves a batch's evidence incomplete. The settle
+   * still runs — the UI shows whatever arrived — but the wants get a
+   * bounded background re-ask instead of a staleness-window verdict
+   * built on silence. Two retries, reset by a fully-answered batch or
+   * by running out — a later declaration starts a fresh episode.
+   * Wired everywhere except event wants: those already walk relay tiers
+   * with fallbacks, so a hung tier is retried by the next one. */
+  const RETRY_DELAY_MS = 2_000;
+  const RETRY_MAX = 2;
+  const retried = new Map<string, number>();
+  const retryIncomplete = (outcome: GroupOutcome, wants: readonly Want[]): void => {
+    if (outcome.timedOut.length === 0) {
+      for (const want of wants) retried.delete(wantKey(want));
+      return;
+    }
+    let due = false;
+    for (const want of wants) {
+      const key = wantKey(want);
+      const attempts = retried.get(key) ?? 0;
+      if (attempts >= RETRY_MAX) {
+        retried.delete(key);
+        continue;
+      }
+      retried.set(key, attempts + 1);
+      pending.set(key, { want, lane: 'background' });
+      due = true;
+    }
+    if (due && timer === undefined) timer = setTimeout(() => void flush(), RETRY_DELAY_MS);
   };
 
   /** The user's own identity events: their write relays plus discovery. */
@@ -393,10 +442,10 @@ export const createScheduler = (
       for (const url of myReadRelays(ctx)) addGroup(groups, url, unknown);
       for (const pubkey of unknown) enqueue({ type: 'relayList', pubkey }, 'background');
     }
-
     if (ctx.pubkey && pubkeys.includes(ctx.pubkey)) {
       for (const url of bootstrapRelays(ctx)) addGroup(groups, url, [ctx.pubkey]);
     }
+
 
     return groups;
   };
@@ -477,31 +526,31 @@ export const createScheduler = (
         ? runGroups(lane, profileGroups(ctx, profiles), (authors) => ({
             kinds: [REPLACEABLE_KIND.profile],
             authors,
-          }))
+          })).then((outcome) => retryIncomplete(outcome, profiles.map((pubkey): Want => ({ type: 'profile', pubkey }))))
         : undefined,
       relayLists.length > 0
         ? runGroups(lane, relayListGroups(ctx, relayLists), (authors) => ({
             kinds: [REPLACEABLE_KIND.relayList],
             authors,
-          }))
+          })).then((outcome) => retryIncomplete(outcome, relayLists.map((pubkey): Want => ({ type: 'relayList', pubkey }))))
         : undefined,
       blossomServers.length > 0
         ? runGroups(lane, relayListGroups(ctx, blossomServers), (authors) => ({
             kinds: [REPLACEABLE_KIND.blossomServers],
             authors,
-          }))
+          })).then((outcome) => retryIncomplete(outcome, blossomServers.map((pubkey): Want => ({ type: 'blossomServers', pubkey }))))
         : undefined,
       follows.length > 0
         ? runGroups(lane, profileGroups(ctx, follows), (authors) => ({
             kinds: [REPLACEABLE_KIND.followList],
             authors,
-          }))
+          })).then((outcome) => retryIncomplete(outcome, follows.map((pubkey): Want => ({ type: 'followList', pubkey }))))
         : undefined,
       mutes.length > 0
         ? runGroups(lane, profileGroups(ctx, mutes), (authors) => ({
             kinds: [REPLACEABLE_KIND.muteList],
             authors,
-          }))
+          })).then((outcome) => retryIncomplete(outcome, mutes.map((pubkey): Want => ({ type: 'muteList', pubkey }))))
         : undefined,
       events.length > 0 ? runEventWants(lane, ctx, events) : undefined,
       addressables.length > 0 ? runAddressableWants(lane, ctx, addressables) : undefined,
@@ -513,6 +562,7 @@ export const createScheduler = (
       connections.length > 0 ? runTagWants(
         lane,
         ctx,
+        connections,
         [...new Set(connections.map((w) => w.derivedIdentityId))],
         (ids) => ({ kinds: [KIND_CONNECTION], '#c': ids, limit: CONNECTION_CAP * ids.length }),
         20,
@@ -520,6 +570,7 @@ export const createScheduler = (
       offers.length > 0 ? runTagWants(
         lane,
         ctx,
+        offers,
         [...new Set(offers.map((w) => w.d))],
         (ids) => ({ kinds: [KIND_CONNECTION], '#d': ids }),
         20,
@@ -528,6 +579,7 @@ export const createScheduler = (
       privateNotes.length > 0 ? runTagWants(
         lane,
         ctx,
+        privateNotes,
         [...new Set(privateNotes.flatMap((w) => w.aliases))],
         (aliases) => ({ kinds: [KIND_PRIVATE_NOTE, KIND_PRIVATE_REPLY], '#f': aliases, limit: PRIVATE_NOTES_LIMIT }),
         50,
@@ -536,6 +588,7 @@ export const createScheduler = (
       privateReplies.length > 0 ? runTagWants(
         lane,
         ctx,
+        privateReplies,
         [...new Set(privateReplies.flatMap((w) => w.noteIds))],
         (ids) => ({ kinds: [KIND_PRIVATE_REPLY], '#n': ids, limit: PRIVATE_REPLY_LIMIT }),
         50,
@@ -597,11 +650,11 @@ export const createScheduler = (
       for (const tier of plan.tiers) {
         for (const url of tier.groups.keys()) addGroup(groups, url, [want.pubkey]);
       }
-      await runGroups(lane, groups, (authors) => ({
+      retryIncomplete(await runGroups(lane, groups, (authors) => ({
         kinds: [want.kind],
         authors,
         '#d': [want.d],
-      }), 1);
+      }), 1), [want]);
     }));
   };
 
@@ -632,7 +685,7 @@ export const createScheduler = (
       for (const [url, ids] of tier.groups) addGroup(groups, url, ids);
     }
 
-    await runGroups(
+    retryIncomplete(await runGroups(
       lane,
       groups,
       (ids) => ({
@@ -641,7 +694,7 @@ export const createScheduler = (
         limit: Math.min(REACTION_CAP * ids.length, 2000),
       }),
       50,
-    );
+    ), wants);
   };
 
   const runThreadWants = async (
@@ -660,7 +713,7 @@ export const createScheduler = (
       for (const tier of plan.tiers) {
         for (const [url, ids] of tier.groups) addGroup(groups, url, ids);
       }
-      await runGroups(
+      retryIncomplete(await runGroups(
         lane,
         groups,
         (ids) => ({
@@ -669,7 +722,7 @@ export const createScheduler = (
           limit: THREAD_LIMIT * ids.length,
         }),
         50,
-      );
+      ), [want]);
     }));
   };
 
@@ -688,7 +741,7 @@ export const createScheduler = (
         for (const [url, authors] of tier.groups) addGroup(groups, url, authors);
       }
     }
-    await runGroups(
+    retryIncomplete(await runGroups(
       lane,
       groups,
       (authors) => ({
@@ -696,7 +749,7 @@ export const createScheduler = (
         authors,
         limit: AUTHOR_NOTES_LIMIT * authors.length,
       }),
-    );
+    ), wants);
   };
 
   const runAuthorActivityWants = async (
@@ -713,7 +766,7 @@ export const createScheduler = (
         for (const [url, authors] of tier.groups) addGroup(groups, url, authors);
       }
     }
-    await runGroups(
+    retryIncomplete(await runGroups(
       lane,
       groups,
       (authors) => ({
@@ -721,7 +774,7 @@ export const createScheduler = (
         authors,
         limit: ACTIVITY_LIMIT * authors.length,
       }),
-    );
+    ), wants);
   };
 
   const runFollowerWants = async (
@@ -736,7 +789,7 @@ export const createScheduler = (
         for (const url of tier.groups.keys()) addGroup(groups, url, [want.pubkey]);
       }
     }
-    await runGroups(
+    retryIncomplete(await runGroups(
       lane,
       groups,
       (pubkeys) => ({
@@ -745,7 +798,7 @@ export const createScheduler = (
         limit: FOLLOWER_CAP,
       }),
       1,
-    );
+    ), wants);
   };
 
   /**
@@ -772,6 +825,7 @@ export const createScheduler = (
   const runTagWants = async (
     lane: Lane,
     ctx: RoutingContext,
+    wants: readonly Want[],
     subjects: string[],
     filterOf: (slice: string[]) => NostrFilter,
     size: number,
@@ -780,7 +834,7 @@ export const createScheduler = (
     if (subjects.length === 0) return;
     const groups: Groups = new Map();
     for (const url of privateRelayGroups(ctx, peers)) addGroup(groups, url, subjects);
-    await runGroups(lane, groups, filterOf, size);
+    retryIncomplete(await runGroups(lane, groups, filterOf, size), wants);
   };
 
   /** Our relay list changed (synced, account switched): run whatever
@@ -889,13 +943,14 @@ export const createScheduler = (
     },
 
     reset: () => {
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
       timer = undefined;
       pending.clear();
       inflight.clear();
       satisfiedAt.clear();
       awaitingRoute.clear();
       askedHints.clear();
+      retried.clear();
       running = undefined;
     },
   };

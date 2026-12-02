@@ -3,6 +3,8 @@ import { KeystoreContext } from './keystoreContext';
 import { NSecSigner } from '@nostrify/nostrify';
 import { flushSession, lock, unlock, isUnlocked, currentPubkey, getSecretKey, storedSession } from './keystore';
 import { flushBurners } from './burners';
+import { clearAliasCache } from '@/lib/aliasCache';
+import { clearRelayCache } from '@/lib/relayCache';
 import { store } from '@/data/store';
 import { scheduler } from '@/data/scheduler';
 import { persister } from '@/data/persist/persist';
@@ -40,7 +42,11 @@ export const KeystoreProvider = ({ children }: { children: React.ReactNode }) =>
     void persister.wipe();
     store.clear();
     scheduler.invalidate();
-    if (identity) flushBurners(identity);
+    if (identity) {
+      flushBurners(identity);
+      clearRelayCache(identity);
+      clearAliasCache(identity);
+    }
   };
 
   const login = useCallback((nsec: string): string => {

@@ -117,7 +117,7 @@ export const PrivateMedia = ({
       onOpen={() => onOpen?.(loaded.blobUrl)}
       className="w-full"
     >
-      <img src={loaded.blobUrl} alt="" className="max-h-96 w-full rounded-sm object-cover" />
+      <img src={loaded.blobUrl} alt="" className="max-h-96 w-full rounded-sm object-cover" loading="lazy" decoding="async" />
     </LightboxTrigger>
   );
 };

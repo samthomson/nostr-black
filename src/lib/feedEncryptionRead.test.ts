@@ -1,13 +1,78 @@
 import { describe, expect, it } from 'vitest';
+import type { NostrEvent } from '@nostrify/nostrify';
 import { generateSecretKey, getEventHash, getPublicKey } from 'nostr-tools';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import {
-  makeRumor,
-  wrapPrivateNote,
-  wrapPrivateReply,
-  type Rumor,
-} from './feedEncryption';
-import { collapseNotes, conversationOn, reactionsTo, tryOpenNote } from './feedEncryptionRead';
+import { makeRumor, noteIdOf, wrapPrivateNote, wrapPrivateReply, type OpenedNote, type Rumor } from '@/lib/feedEncryption';
+import { collapseNotes, conversationsOn, reactionsTo, tryOpenNote } from './feedEncryptionRead';
+
+const ALICE = 'a'.repeat(64);
+const BOB = 'b'.repeat(64);
+const CEK = new Uint8Array(32).fill(7);
+const NOTE = noteIdOf(CEK);
+
+const noteOf = (id: string, cek: Uint8Array = CEK): OpenedNote => ({
+  wrapper: {
+    id: `w-${id}`.padEnd(64, '0'),
+    pubkey: ALICE,
+    created_at: 100,
+    kind: 1370,
+    tags: [],
+    content: '',
+    sig: 'c'.repeat(128),
+  },
+  rumor: { id, pubkey: ALICE, created_at: 100, kind: 1, tags: [], content: 'note' },
+  replyCek: cek,
+});
+
+/** Wrappers address a note by the id its reply CEK derives. */
+const wrapperOf = (id: string, tags: string[][]): NostrEvent => ({
+  id: id.padStart(64, '0'),
+  pubkey: BOB,
+  created_at: 200,
+  kind: 1470,
+  tags,
+  content: '',
+  sig: 'c'.repeat(128),
+});
+
+/** Opens without crypto: the rumor mirrors the wrapper. */
+const open = (cek: Uint8Array, event: NostrEvent): Rumor => ({
+  id: event.id,
+  pubkey: event.pubkey,
+  created_at: event.created_at,
+  kind: 1,
+  tags: [],
+  content: 'reply',
+});
+
+describe('conversationsOn', () => {
+  it('processes an event once per note, even with a duplicated n tag', () => {
+    const duplicate = wrapperOf('1', [['n', NOTE], ['n', NOTE], ['n', 'unrelated']]);
+    const single = wrapperOf('2', [['n', NOTE]]);
+
+    const [conversation] = conversationsOn([noteOf('root')], [duplicate, single], open);
+
+    // One appearance per wrapper — never one per duplicate tag.
+    expect(conversation.replies).toHaveLength(2);
+    expect(conversation.replies.map((r) => r.wrapper.id)).toEqual([
+      '1'.padStart(64, '0'),
+      '2'.padStart(64, '0'),
+    ]);
+  });
+
+  it('aligns results with the notes by index', () => {
+    const other = noteOf('other-note', new Uint8Array(32).fill(9));
+    const conversations = conversationsOn(
+      [noteOf('root'), other],
+      [wrapperOf('1', [['n', NOTE]])],
+      open,
+    );
+
+    expect(conversations).toHaveLength(2);
+    expect(conversations[0]?.replies).toHaveLength(1);
+    expect(conversations[1]?.replies).toHaveLength(0);
+  });
+});
 
 const pair = () => {
   const sk = generateSecretKey();
@@ -50,7 +115,7 @@ describe('collapseNotes', () => {
   });
 });
 
-describe('conversationOn', () => {
+describe('conversation splitting', () => {
   it("splits the author's note revisions from replies; forged revisions never supersede", () => {
     const alice = pair();
     const bob = pair();
@@ -72,7 +137,7 @@ describe('conversationOn', () => {
       wrapPrivateReply(eve.sk, replyCek, eveForge),
     ];
 
-    const conversation = conversationOn(opened, events);
+    const [conversation] = conversationsOn([opened], events);
     expect(conversation.revisions.map((r) => r.rumor.content)).toEqual(['root v2']);
     expect(conversation.replies.map((r) => r.rumor.content)).toEqual(['bob v2', 'not a revision']);
   });
@@ -85,7 +150,7 @@ describe('conversationOn', () => {
 
     const v2 = rumorOf(alice.pk, 'v2', [['reply_cek', bytesToHex(replyCek)], ['revision_of', root.id]], root.created_at + 10);
     const v3 = rumorOf(alice.pk, 'v3', [['reply_cek', bytesToHex(replyCek)], ['revision_of', v2.id]], v2.created_at + 10);
-    const conversation = conversationOn(opened, [
+    const [conversation] = conversationsOn([opened], [
       wrapPrivateReply(alice.sk, replyCek, v3),
       wrapPrivateReply(alice.sk, replyCek, v2),
     ]);
@@ -100,7 +165,7 @@ describe('conversationOn', () => {
     const opened = tryOpenNote(bob.sk, parent)!;
     const bobV1 = rumorOf(bob.pk, 'reply v1', [['e', root.id]], root.created_at + 10);
     const bobV2 = rumorOf(bob.pk, 'reply v2', [['e', root.id], ['revision_of', bobV1.id]], root.created_at + 20);
-    const conversation = conversationOn(opened, [
+    const [conversation] = conversationsOn([opened], [
       wrapPrivateReply(bob.sk, replyCek, bobV1),
       wrapPrivateReply(bob.sk, replyCek, bobV2),
     ]);
@@ -120,7 +185,7 @@ describe('private reactions', () => {
 
     const plus = makeRumor(bob.pk, '+', [['e', root.id]], 7).rumor;
     const textReply = rumorOf(bob.pk, 'a real reply', [['e', root.id]], root.created_at + 10);
-    const conversation = conversationOn(opened, [
+    const [conversation] = conversationsOn([opened], [
       wrapPrivateReply(bob.sk, replyCek, plus),
       wrapPrivateReply(bob.sk, replyCek, textReply),
     ]);
@@ -137,7 +202,7 @@ describe('private reactions', () => {
     const opened = tryOpenNote(bob.sk, parent)!;
     const reply = rumorOf(bob.pk, 'reply here', [['e', root.id]], root.created_at + 10);
 
-    const conversation = conversationOn(opened, [
+    const [conversation] = conversationsOn([opened], [
       wrapPrivateReply(bob.sk, replyCek, makeRumor(bob.pk, '+', [['e', root.id]], 7).rumor),
       wrapPrivateReply(alice.sk, replyCek, makeRumor(alice.pk, '❤', [['e', reply.id]], 7).rumor),
     ]);
@@ -155,10 +220,12 @@ describe('private reactions', () => {
     const [parent] = wrapPrivateNote(alice.sk, [bob.pk], root);
     const opened = tryOpenNote(bob.sk, parent)!;
 
-    const reactionOf = (content: string, at: number): Rumor =>
-      ({ ...{ pubkey: bob.pk, created_at: at, kind: 7, tags: [['e', root.id]], content }, id: getEventHash({ pubkey: bob.pk, created_at: at, kind: 7, tags: [['e', root.id]], content }) });
+    const reactionOf = (content: string, at: number): Rumor => {
+      const template = { pubkey: bob.pk, created_at: at, kind: 7, tags: [['e', root.id]], content };
+      return { ...template, id: getEventHash(template) };
+    };
     // the older one lands later — order on the wire must not matter
-    const conversation = conversationOn(opened, [
+    const [conversation] = conversationsOn([opened], [
       wrapPrivateReply(bob.sk, replyCek, reactionOf('❤', root.created_at + 20)),
       wrapPrivateReply(bob.sk, replyCek, reactionOf('+', root.created_at + 10)),
     ]);

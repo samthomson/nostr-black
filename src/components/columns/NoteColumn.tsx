@@ -148,7 +148,7 @@ export const NoteColumn = ({
             conversation={privPost.conversation}
             pending={privFeed.pending}
             onReply={reply}
-            onReact={(parent, target, emoji) => react(parent, target, privPost.conversation, emoji)}
+            onReact={react}
             onEditReply={editReply}
             anchorId={anchorId}
             onOpenReply={(r) => onOpen({ id: r.rumor.id, private: true }, depth + 1)}

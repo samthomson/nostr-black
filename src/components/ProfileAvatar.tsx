@@ -50,6 +50,8 @@ export const ProfileAvatar = ({
           <AvatarImage
             src={picture}
             alt={metadata?.name ?? 'avatar'}
+            loading="lazy"
+            decoding="async"
             onLoadingStatusChange={setImgStatus}
           />
         )}

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { createStore, eventKey, replaceableKey } from '@/data/store';
-import { identityCodec, setCodec } from './codec';
+import { getCodec, identityCodec, setCodec } from './codec';
 import { ADDRESSABLE, closeDatabase, database, deleteDatabase, EVENTS, META, REPLACEABLE } from './db';
 import { createPersister } from './persist';
 
@@ -222,6 +222,108 @@ describe('hydration', () => {
     await reader.start();
     expect(second.getEvent(n.id)?.content).toBe('boxed');
     await reader.stop();
+  });
+
+  it('evicts old regular events from disk at boot; profiles never evict', async () => {
+    const first = createStore();
+    const writer = createPersister(first, { flushMs: 60_000, diskKeep: 3 });
+    await writer.start();
+
+    first.ingest([
+      event({ kind: 0, id: '1'.repeat(64), created_at: 1, content: '{"name":"alice"}' }),
+      ...Array.from({ length: 6 }, (_, i) =>
+        event({ id: (i + 2).toString().padStart(64, '0'), created_at: i + 10 })),
+    ], 'wss://a/');
+    await writer.flush();
+    await writer.stop();
+
+    const second = createStore();
+    const reader = createPersister(second, { flushMs: 60_000, diskKeep: 3 });
+    await reader.start();
+
+    const db = await database();
+    expect(await db.count(EVENTS)).toBe(3);
+    const ids = (await Promise.all((await db.getAllFromIndex(EVENTS, 'seq'))
+      .map(async (row) => (await getCodec().decode(row.body)).event.id)));
+    // The newest-written notes survive; the oldest rows are gone.
+    expect(ids).toEqual(['5'.padStart(64, '0'), '6'.padStart(64, '0'), '7'.padStart(64, '0')]);
+    // Profiles live in their own store, outside the eviction path.
+    expect(await db.count(REPLACEABLE)).toBe(1);
+    expect(second.getReplaceable(0, ALICE)?.content).toBe('{"name":"alice"}');
+  });
+
+  it('evicts nothing when the store sits at the keep cap', async () => {
+    const first = createStore();
+    const writer = createPersister(first, { flushMs: 60_000, diskKeep: 3 });
+    await writer.start();
+    first.ingest(
+      Array.from({ length: 3 }, (_, i) =>
+        event({ id: (i + 1).toString().padStart(64, '0'), created_at: i + 10 })),
+      'wss://a/',
+    );
+    await writer.flush();
+    await writer.stop();
+
+    const second = createStore();
+    const reader = createPersister(second, { flushMs: 60_000, diskKeep: 3 });
+    await reader.start();
+
+    expect(await (await database()).count(EVENTS)).toBe(3);
+  });
+
+  it('fills each window from a long single-class tail without mixing', async () => {
+    const first = createStore();
+    const writer = createPersister(first, { flushMs: 60_000, eventWindow: 2, engagementWindow: 3 });
+    await writer.start();
+
+    // 30 reactions, then 5 feed notes on top: the read walks backwards
+    // and both windows must fill from their own class.
+    first.ingest([
+      ...Array.from({ length: 30 }, (_, i) =>
+        event({ id: (i + 1).toString().padStart(64, '0'), created_at: i + 1, kind: 7 })),
+      ...Array.from({ length: 5 }, (_, i) =>
+        event({ id: (i + 31).toString().padStart(64, '0'), created_at: i + 100, kind: 1 })),
+    ], 'wss://a/');
+    await writer.flush();
+    await writer.stop();
+
+    const second = createStore();
+    const reader = createPersister(second, { flushMs: 60_000, eventWindow: 2, engagementWindow: 3 });
+    await reader.start();
+
+    expect(second.queryByKind(1)).toHaveLength(2);
+    expect(second.queryByKind(7)).toHaveLength(3);
+    expect(second.queryByKind(1).map((e) => e.created_at)).toEqual([104, 103]);
+  });
+
+  it('a rewritten row moves to the tail and is never evicted as old', async () => {
+    const first = createStore();
+    const writer = createPersister(first, { flushMs: 60_000, diskKeep: 3 });
+    await writer.start();
+
+    const oldest = event({ id: '1'.padStart(64, '0'), created_at: 10 });
+    first.ingest([oldest], 'wss://a/');
+    first.ingest([event({ id: '2'.padStart(64, '0'), created_at: 20 })], 'wss://a/');
+    first.ingest([event({ id: '3'.padStart(64, '0'), created_at: 30 })], 'wss://a/');
+    await writer.flush();
+    // The oldest row is rewritten (newer copy, same id) — its seq moves
+    // to the tail, ahead of rows written after the original.
+    first.ingest([event({ id: '1'.padStart(64, '0'), created_at: 99 })], 'wss://a/');
+    await writer.flush();
+    first.ingest([event({ id: '4'.padStart(64, '0'), created_at: 40 })], 'wss://a/');
+    await writer.flush();
+    await writer.stop();
+
+    const second = createStore();
+    const reader = createPersister(second, { flushMs: 60_000, diskKeep: 3 });
+    await reader.start();
+
+    expect(second.getEvent('1'.padStart(64, '0'))?.created_at).toBe(99);
+    const db = await database();
+    expect(await db.count(EVENTS)).toBe(3);
+    const ids = (await Promise.all((await db.getAllFromIndex(EVENTS, 'seq'))
+      .map(async (row) => (await getCodec().decode(row.body)).event.id)));
+    expect(ids).toEqual(['3'.padStart(64, '0'), '1'.padStart(64, '0'), '4'.padStart(64, '0')]);
   });
 
   it('does not let a disk copy overwrite a newer in-memory event', async () => {

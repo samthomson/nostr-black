@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { ArrowUp } from 'lucide-react';
 import { Note } from '@/components/Note';
@@ -57,10 +57,10 @@ export const Feed = () => {
     return () => window.removeEventListener('scroll', maybe);
   }, [pending.length, acceptPending]);
 
-  const accept = () => {
+  const accept = useCallback(() => {
     heightBeforeAccept.current = document.documentElement.scrollHeight;
     acceptPending();
-  };
+  }, [acceptPending]);
 
   const emptyCard = (text: string) => (
     <Card className="border-dashed">
@@ -113,8 +113,10 @@ export const Feed = () => {
   );
 };
 
-/** One note, with the provenance the store recorded when it arrived. */
-const FeedNote = ({ event }: { event: NostrEvent }) => {
+/** One note, with the provenance the store recorded when it arrived.
+ * Memoized on the event identity — a feed re-render (new page, pending
+ * churn) re-renders only notes that are actually new. */
+const FeedNote = memo(function FeedNote({ event }: { event: NostrEvent }) {
   const { foundOn, route } = useProvenance(event.id);
   const visible = useVisibility(event);
   return (
@@ -122,7 +124,7 @@ const FeedNote = ({ event }: { event: NostrEvent }) => {
       <Note event={event} foundOn={foundOn} route={route} />
     </div>
   );
-};
+});
 
 const NewNotes = ({ count, onAccept }: { count: number; onAccept: () => void }) => (
   <button

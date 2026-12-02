@@ -122,7 +122,8 @@ export interface Conversation {
   reactions: readonly OpenedReply[];
 }
 
-export const conversationOn = (
+/** Per-note conversation split — the worker behind `conversationsOn`. */
+const conversationOn = (
   note: OpenedNote,
   events: readonly NostrEvent[],
   open: (cek: Uint8Array, event: NostrEvent) => Rumor | undefined = tryOpenReply,
@@ -179,6 +180,35 @@ export const conversationOn = (
     });
 
   return { revisions: chain, replies, reactions };
+};
+
+/**
+ * Conversations for many notes in one pass. Grouping conversation events
+ * by their `n` tag once makes the matching O(events) instead of a full
+ * scan per note; each note's roles and revision chains are then built
+ * from just its own group. Results align with `notes` by index.
+ */
+export const conversationsOn = (
+  notes: readonly OpenedNote[],
+  events: readonly NostrEvent[],
+  open: (cek: Uint8Array, event: NostrEvent) => Rumor | undefined = tryOpenReply,
+): Conversation[] => {
+  const byNote = new Map<string, NostrEvent[]>();
+  for (const event of events) {
+    // A wrapper can carry the same `n` tag twice (malformed or
+    // adversarial): it matches the note once, the way the old per-note
+    // `tags.some` scan did — never one appearance per duplicate tag.
+    const seen = new Set<string>();
+    for (const [name, value] of event.tags) {
+      if (name !== 'n' || !value || seen.has(value)) continue;
+      seen.add(value);
+      const group = byNote.get(value);
+      if (group) group.push(event);
+      else byNote.set(value, [event]);
+    }
+  }
+  return notes.map((note) =>
+    conversationOn(note, byNote.get(noteIdOf(note.replyCek)) ?? [], open));
 };
 
 export interface Reaction {

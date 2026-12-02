@@ -204,25 +204,20 @@ export const relayPlan = (intent: Intent, ctx: RoutingContext): RelayPlan => {
     }
 
     case 'engagement': {
-      // Replies belong on the relays that served the note — that is the
-      // outbox model working as intended, and those connections are already
-      // warm. Each relay is asked only about the notes it served.
-      const groups = new Map<string, string[]>();
-      for (const target of intent.targets) {
-        for (const url of clean(target.foundOn)) {
-          const ids = groups.get(url) ?? [];
-          ids.push(target.id);
-          groups.set(url, ids);
-        }
-      }
-      const tiers: RelayTier[] = [];
-      if (groups.size > 0) tiers.push({ groups: byCoverage(groups) });
+      // One batch, full overlap: every relay in the union gets every
+      // target id. A relay holding none of them answers EOSE immediately,
+      // so the wider filter costs nothing — and no single slow relay can
+      // orphan one target's counts, because any answering relay supplies
+      // everything it has. Asking each relay only about the notes it
+      // served bought nothing (same REQ count) and made one timeout erase
+      // one note's counts for the staleness window.
+      const ids = intent.targets.map((t) => t.id);
+      const relays = [...new Set(intent.targets.flatMap((t) => clean(t.foundOn)))];
+      const tiers: RelayTier[] = relays.length > 0 ? [uniform(relays, ids)] : [];
 
       // Only for an opened thread, where completeness outweighs cost.
       const inbox = authorRead(ctx, intent.rootAuthor);
-      if (inbox.length > 0) {
-        tiers.push(uniform(inbox, intent.targets.map((t) => t.id)));
-      }
+      if (inbox.length > 0) tiers.push(uniform(inbox, ids));
       return { tiers };
     }
 

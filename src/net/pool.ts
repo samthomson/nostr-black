@@ -15,8 +15,9 @@
  */
 
 import { openIo, type RelayIo } from './io';
-import { getAuthSigner, logEgress, onAuthSignerChange, type TransportRoute } from './egress';
 import { isDesktop } from './runtime';
+import { getAuthSigner, logEgress, onAuthSignerChange, type TransportRoute } from './egress';
+
 
 export type Frame = unknown[];
 
@@ -49,15 +50,20 @@ export interface RelayLease {
  */
 let maxConnections = isDesktop() ? 8 : 16;
 
-/** Tor allows fewer circuits than clearnet; the desktop toggle moves this. */
+/** Circuit cap by runtime — Tor holds fewer concurrent circuits than
+ * clearnet (docs/data-layer.md § circuit budget). Nothing varies this in
+ * production today; the settings UI TODO is the intended future caller. */
 export const setMaxConnections = (n: number): void => {
   maxConnections = Math.max(1, n);
 };
 
 export const getMaxConnections = (): number => maxConnections;
 
-/** How long a connection with no subscriptions stays open. */
-const IDLE_MS = 45_000;
+/** How long a connection with no subscriptions stays open. Must comfortably
+ * outlast the feed's poll cadence (45s clearnet, 180s Tor): closing between
+ * polls made every poll rebuild a Tor circuit, which is the most expensive
+ * thing this app does. */
+export const IDLE_MS = 300_000;
 
 /** A relay that refuses to connect is backed off, doubling to this ceiling. */
 const BACKOFF_BASE_MS = 2_000;

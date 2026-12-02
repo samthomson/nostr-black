@@ -144,7 +144,7 @@ export const useFeed = (): Feed => {
   }, [engine]);
   const acceptPending = useCallback(() => engine.acceptPending(), [engine]);
 
-  const notes = state.pages.flatMap((page) => page.events);
+  const notes = useMemo(() => state.pages.flatMap((page) => page.events), [state]);
 
   // Until the first NIP-65 sync attempt finishes, an empty feed may just
   // mean we asked the wrong relays. The user sees loading, not a verdict.

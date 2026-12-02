@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { nip19 } from 'nostr-tools';
 import { useProfile } from '@/data/hooks/useProfile';
@@ -6,6 +7,10 @@ import { cn } from '@/lib/utils';
 import { sanitizeUrl } from '@/lib/sanitizeUrl';
 import type { PrivacyGrade } from '@/lib/privacy';
 import { MEDIA_URL } from '@/lib/mediaUrls';
+
+/** The content tokenizer: entity/url/hashtag tokens split off plain text.
+ * Module-level so identical content splits identically and cheaply. */
+const TOKEN_SPLIT = /(nostr:[a-z0-9]+|@(?:npub|nprofile|note|nevent|naddr)1[a-z0-9]+|https?:\/\/[^\s]+|#[\p{L}\p{N}_]+)/gu;
 
 /**
  * Note-content rendering, shared by the feed and the broadcast modal's
@@ -16,7 +21,7 @@ import { MEDIA_URL } from '@/lib/mediaUrls';
  * that have no media grid can pass `keepMediaUrls` to link them.
  * Never uses innerHTML — event content is untrusted (see AGENTS.md).
  */
-export const RenderedContent = ({
+export const RenderedContent = memo(({
   content,
   grade,
   keepMediaUrls = false,
@@ -25,17 +30,25 @@ export const RenderedContent = ({
   grade: PrivacyGrade;
   /** Link image URLs instead of dropping them (surfaces with no media grid). */
   keepMediaUrls?: boolean;
-}) => (
-  <>
-    {content
-      .split(/(nostr:[a-z0-9]+|@(?:npub|nprofile|note|nevent|naddr)1[a-z0-9]+|https?:\/\/[^\s]+|#[\p{L}\p{N}_]+)/gu)
+}) => {
+  // The split is the whole cost of this component — memoized so a note
+  // re-rendering with unchanged content never re-tokenizes it.
+  const tokens = useMemo(
+    () => content
+      .split(TOKEN_SPLIT)
       .filter(Boolean)
-      .filter((token) => !(token.startsWith('http') && MEDIA_URL.test(token) && !keepMediaUrls))
-      .map((token, i) => (
+      .filter((token) => !(token.startsWith('http') && MEDIA_URL.test(token) && !keepMediaUrls)),
+    [content, keepMediaUrls],
+  );
+
+  return (
+    <>
+      {tokens.map((token, i) => (
         <ContentToken key={i} token={token} grade={grade} />
       ))}
-  </>
-);
+    </>
+  );
+});
 
 /** Link/accent colour for a privacy-graded surface: copper pops on the
  * light public surface; on dark grades the grade's own fg keeps links
@@ -43,7 +56,7 @@ export const RenderedContent = ({
 const refClass = (grade: PrivacyGrade): string =>
   grade === 'public' ? 'text-copper' : 'text-privacy-private-fg';
 
-const ContentToken = ({ token, grade }: { token: string; grade: PrivacyGrade }) => {
+const ContentToken = memo(({ token, grade }: { token: string; grade: PrivacyGrade }) => {
   if (token.startsWith('nostr:')) {
     return <NostrRef bech32={token.slice(6)} grade={grade} />;
   }
@@ -74,7 +87,7 @@ const ContentToken = ({ token, grade }: { token: string; grade: PrivacyGrade }) 
     );
   }
   return token;
-};
+});
 
 /** Renders a bech32 id (npub/note/nevent/naddr…) as a link to its route. */
 const NostrRef = ({ bech32, grade }: { bech32: string; grade: PrivacyGrade }) => {

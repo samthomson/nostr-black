@@ -1,9 +1,11 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { RelayEntry } from '@/data/routing';
-import { setSelf } from '@/data/context';
+import { getSelf, setSelf } from '@/data/context';
 import { scheduler } from '@/data/scheduler';
+import { store } from '@/data/store';
 import { persister } from '@/data/persist/persist';
 import { startResolver } from '@/data/resolver';
+import { loadCachedRelayLists, rememberRelayLists } from '@/lib/relayCache';
 import { useBootstrap } from '@/data/hooks/useBootstrap';
 import { useAppContext } from '@/hooks/useAppContext';
 import { useUserState } from '@/hooks/useUserState';
@@ -35,8 +37,25 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     void persister.start();
     const stopResolver = startResolver();
+    // Remember other people's relay lists as they land, so the next
+    // reload routes the first page from facts it already has: one
+    // batched write per ingest batch, never a full-cache rewrite per
+    // event. Own list is excluded — it lives in user-state and gates
+    // the self-routed wants.
+    const stopRemember = store.watch({
+      onIngest: (_keys, events) => {
+        const account = getSelf().pubkey;
+        if (!account) return;
+        const relayLists = events.filter(
+          (event) => event.kind === 10002 && event.pubkey !== account,
+        );
+        if (relayLists.length > 0) rememberRelayLists(account, relayLists);
+      },
+      onClear: () => undefined,
+    });
     return () => {
       stopResolver();
+      stopRemember();
       void persister.stop();
     };
   }, []);
@@ -53,6 +72,16 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       scheduler.reroute();
     }
   }, [pubkey, myRelays, discovery]);
+
+  // Routing facts this account already learned go back into the store at
+  // boot: the first page after a reload routes immediately instead of
+  // waiting out the relay-list ladder, while the background refresh (the
+  // relayList wants still re-ask) replaces anything that changed away.
+  // Runs before the first flush — the 80ms debounce outlives this effect.
+  useEffect(() => {
+    if (!pubkey) return;
+    store.restore(loadCachedRelayLists(pubkey).map((event) => ({ event, foundOn: [] })));
+  }, [pubkey]);
 
   // Switching accounts changes where everything is looked up, so nothing
   // learned under the old one may count as fresh. Only staleness is reset:

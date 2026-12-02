@@ -52,7 +52,7 @@ const PrivateThreadBody = ({ id }: { id: string }) => {
         open
         pending={false}
         onReply={reply}
-        onReact={(note, target, emoji) => react(note, target, item.conversation, emoji)}
+        onReact={react}
         onEdit={edit}
         onEditReply={editReply}
         onDelete={remove}

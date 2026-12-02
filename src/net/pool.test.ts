@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { RelayIo } from './io';
+import { IDLE_MS } from './pool';
 
 vi.mock('@/net/runtime', () => ({ isDesktop: () => false }));
 
@@ -190,7 +191,7 @@ describe('relay connection pool', () => {
     lease.release();
     expect(poolStatus()).toHaveLength(1);
 
-    await vi.advanceTimersByTimeAsync(46_000);
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 1_000);
 
     expect(FakeIo.opened[0].closed).toBe(true);
     expect(poolStatus()).toEqual([]);
@@ -202,7 +203,7 @@ describe('relay connection pool', () => {
     const drop = await leaseRelay('wss://one/', 'sub-b', handlersFor(noopHandlers()));
     drop.release();
 
-    await vi.advanceTimersByTimeAsync(46_000);
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 1_000);
 
     expect(FakeIo.opened[0].closed).toBe(false);
     keep.release();

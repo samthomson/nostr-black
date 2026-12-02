@@ -464,7 +464,7 @@ describe('event wants', () => {
 });
 
 describe('engagement wants', () => {
-  it('asks each relay only about the notes it served', async () => {
+  it('gives every relay in the union the full target set', async () => {
     const { scheduler, store } = build();
     const a = '1'.repeat(64);
     const b = '2'.repeat(64);
@@ -486,8 +486,10 @@ describe('engagement wants', () => {
         .map(([url, filters]) => [url, [...(filters[0]['#e'] ?? [])].sort()]),
     );
 
-    expect(byUrl['wss://one/']).toEqual([a]);
-    expect(byUrl['wss://two/']).toEqual([b]);
+    // Full overlap: a slow relay can no longer orphan one target's counts,
+    // because every relay in the union was asked about every target.
+    expect(byUrl['wss://one/']).toEqual([a, b]);
+    expect(byUrl['wss://two/']).toEqual([a, b]);
     expect(byUrl['wss://mine/']).toBeUndefined();
   });
 
@@ -539,6 +541,95 @@ describe('engagement wants', () => {
     await scheduler.flush();
     const later = queryRelay.mock.calls.filter(([, filters]) => filters[0]['#e']?.[0] === '2'.repeat(64));
     expect(later.length).toBeGreaterThan(0);
+  });
+
+  it('re-asks in the background when a relay misses the lane deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, store } = build();
+      const a = '1'.repeat(64);
+      store.ingest([
+        { id: a, pubkey: ALICE, created_at: 1, kind: 1, tags: [], content: '', sig: 'c'.repeat(128) },
+      ], 'wss://one/');
+
+      // First ask: the relay hangs past the lane deadline — silence must
+      // not become a five-minute verdict.
+      queryRelay.mockImplementationOnce(() => new Promise(() => {}));
+      scheduler.want({ type: 'engagement', target: a }, 'interactive');
+      const first = scheduler.flush();
+      await vi.advanceTimersByTimeAsync(16_000);
+      await first;
+      expect(queryRelay).toHaveBeenCalledTimes(1);
+
+      // The bounded retry fires ~2s later; the relay answers this time.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(queryRelay).toHaveBeenCalledTimes(2);
+
+      // A fully-answered run resets the retry count — nothing further.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(queryRelay).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives up after two background retries', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, store } = build();
+      const a = '1'.repeat(64);
+      store.ingest([
+        { id: a, pubkey: ALICE, created_at: 1, kind: 1, tags: [], content: '', sig: 'c'.repeat(128) },
+      ], 'wss://one/');
+
+      // Every ask hangs: one initial + two retries, then a verdict.
+      queryRelay.mockImplementation(() => new Promise(() => {}));
+      scheduler.want({ type: 'engagement', target: a }, 'interactive');
+      const run = scheduler.flush();
+      await vi.advanceTimersByTimeAsync(16_000);
+      await run;
+
+      await vi.advanceTimersByTimeAsync(18_000); // retry 1 runs, hangs, deadline
+      await vi.advanceTimersByTimeAsync(18_000); // retry 2 runs, hangs, deadline
+      expect(queryRelay).toHaveBeenCalledTimes(3);
+
+      await vi.advanceTimersByTimeAsync(60_000); // no third retry
+      expect(queryRelay).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts a relay unanswered when one of its slices hangs past the deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, store } = build();
+      // 51 targets on one relay → two slices at the 50-id chunk. One
+      // slice answers, the sibling hangs: the relay must still count as
+      // unanswered, or the hung slice's subjects settle a verdict on
+      // silence.
+      const targets = Array.from({ length: 51 }, (_, i) => String(i + 1).padStart(64, '0'));
+      store.ingest(targets.map((id) => ({
+        id, pubkey: ALICE, created_at: 1, kind: 1, tags: [], content: '', sig: 'c'.repeat(128),
+      })), 'wss://one/');
+
+      let asks = 0;
+      queryRelay.mockImplementation(() => {
+        asks += 1;
+        return asks === 1 ? Promise.resolve([]) : new Promise(() => {});
+      });
+      for (const target of targets) scheduler.want({ type: 'engagement', target }, 'interactive');
+      const run = scheduler.flush();
+      await vi.advanceTimersByTimeAsync(16_000);
+      await run;
+      expect(queryRelay).toHaveBeenCalledTimes(2);
+
+      // The hung slice re-asks in the background instead of a verdict.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(queryRelay.mock.calls.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

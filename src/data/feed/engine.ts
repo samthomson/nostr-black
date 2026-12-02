@@ -113,6 +113,9 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
   const pageWaitMs = deps.pageWaitMs ?? 8_000;
 
   let state = emptyState();
+  /** Ids on screen across all sealed pages, kept incrementally — a Set
+   * rebuilt over every page on every seal/poll grew with scroll depth. */
+  let renderedIds = new Set<string>();
   const listeners = new Set<() => void>();
 
   const set = (next: Partial<FeedState>): void => {
@@ -222,8 +225,6 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
     }));
   };
 
-  const rendered = (): Set<string> =>
-    new Set(state.pages.flatMap((page) => page.events.map((e) => e.id)));
 
   const hydrateFromStore = (): boolean => {
     if (state.pages.length > 0) return false;
@@ -235,6 +236,7 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
 
     const oldest = events[events.length - 1].created_at;
     const newest = events[0].created_at;
+    renderedIds = new Set(events.map((e) => e.id));
     set({
       pages: [{ events, floor: oldest, sealedAt: 0, hydrated: true }],
       ceiling: newest,
@@ -262,12 +264,16 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
       return;
     }
 
-    const already = replace ? new Set<string>() : rendered();
+    const already = replace ? new Set<string>() : renderedIds;
     const eligible = page.events.filter((e) => !already.has(e.id));
     const events = eligible.slice(0, PAGE_LIMIT);
     const clipped = eligible.length > events.length;
     const oldest = events.at(-1)?.created_at;
     const next = { events, floor: page.floor, sealedAt, hydrated: false };
+    if (events.length > 0) {
+      if (replace) renderedIds.clear();
+      for (const e of events) renderedIds.add(e.id);
+    }
 
     set({
       pages: events.length > 0
@@ -319,7 +325,7 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
     const authors = spec.authors();
     if (authors.length === 0 || state.ceiling === 0) return false;
 
-    const already = rendered();
+    const already = renderedIds;
     const buffered = new Set(state.pending.map((e) => e.id));
     const fresh = target
       .queryByAuthors(authors, spec.kinds(), { since: state.ceiling + 1 })
@@ -334,6 +340,7 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
       const events = incoming.sort(
         (a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1),
       );
+      for (const e of events) renderedIds.add(e.id);
       set({
         pages: [
           {
@@ -395,6 +402,7 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
 
     const events = [...state.pending]
       .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1));
+    for (const e of events) renderedIds.add(e.id);
 
     set({
       pages: [{ events, floor: events[events.length - 1].created_at, sealedAt: Date.now(), hydrated: true }, ...state.pages],
@@ -405,6 +413,7 @@ export const createFeedEngine = (spec: FeedSpec, deps: EngineDeps = {}): FeedEng
 
   const reset = (): void => {
     state = emptyState();
+    renderedIds = new Set<string>();
     for (const listener of [...listeners]) listener();
   };
 

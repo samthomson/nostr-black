@@ -3,6 +3,7 @@ import type { NostrEvent } from '@nostrify/nostrify';
 import { store } from '@/data/store';
 import { ACTIVITY_KINDS } from '@/data/scheduler';
 import { isPending, useEntity } from './useEntity';
+import { useRelevantIngest } from './useRelevantIngest';
 
 const EMPTY: NostrEvent[] = [];
 
@@ -18,10 +19,13 @@ export const useAuthorActivity = (pubkey: string | undefined) => {
   const settle = useEntity(pubkey ? { type: 'authorActivity', pubkey } : undefined, 'interactive');
 
   const cache = useRef<NostrEvent[]>([]);
-  const subscribe = useCallback(
-    (onChange: () => void) => store.watch({ onIngest: () => onChange(), onClear: () => onChange() }),
-    [],
+  const isRelevant = useCallback(
+    (events: readonly NostrEvent[]) =>
+      pubkey !== undefined
+      && events.some((e) => e.pubkey === pubkey && ACTIVITY_KINDS.includes(e.kind)),
+    [pubkey],
   );
+  const subscribe = useRelevantIngest(isRelevant);
   const snapshot = useCallback((): NostrEvent[] => {
     if (!pubkey) return EMPTY;
     const next = ACTIVITY_KINDS.flatMap((kind) => store.queryReplaceableHistory(kind, pubkey))

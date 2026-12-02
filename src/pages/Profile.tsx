@@ -213,7 +213,7 @@ const ProfileBody = ({ pubkey }: { pubkey: string }) => {
             conversation={item.post.conversation}
             open={false}
             onReply={reply}
-            onReact={(note, target, emoji) => react(note, target, item.post.conversation, emoji)}
+            onReact={react}
             onEdit={edit}
             onEditReply={editReply}
             onDelete={remove}

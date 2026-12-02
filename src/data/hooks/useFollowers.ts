@@ -1,7 +1,9 @@
 import { useCallback, useRef, useSyncExternalStore } from 'react';
+import type { NostrEvent } from '@nostrify/nostrify';
 import { store } from '@/data/store';
 import { FOLLOWER_CAP } from '@/data/scheduler';
 import { isPending, useEntity } from './useEntity';
+import { useRelevantIngest } from './useRelevantIngest';
 
 export interface FollowerSample {
   count: number;
@@ -27,14 +29,11 @@ export const useFollowers = (pubkey: string | undefined): FollowerSample => {
   );
   const cache = useRef({ count: 0, capped: false, pubkeys: [] as string[] });
 
-  const subscribe = useCallback(
-    (onChange: () => void) =>
-      store.watch({
-        onIngest: () => onChange(),
-        onClear: () => onChange(),
-      }),
+  const isRelevant = useCallback(
+    (events: readonly NostrEvent[]) => events.some((e) => e.kind === 3),
     [],
   );
+  const subscribe = useRelevantIngest(isRelevant);
 
   const snapshot = useCallback((): { count: number; capped: boolean; pubkeys: string[] } => {
     if (!pubkey) return cache.current;

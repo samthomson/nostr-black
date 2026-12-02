@@ -261,9 +261,19 @@ describe('queryByKind', () => {
       event({ id: '2'.repeat(64), pubkey: 'c'.repeat(64), kind: 3, tags: [['p', alice]] }),
       event({ id: '3'.repeat(64), kind: 1 }),
     ], 'wss://a/');
-
     expect(store.queryByKind(3)).toHaveLength(2);
     expect(store.queryByKind(1)).toHaveLength(1);
+  });
+
+  it('holds only the winner after a replaceable supersede', () => {
+    const store = createStore();
+    const older = event({ kind: 0, id: '1'.repeat(64), created_at: 10, content: 'old' });
+    const newer = event({ kind: 0, id: '2'.repeat(64), created_at: 20, content: 'new' });
+    store.ingest([older, newer], 'wss://a/');
+
+    const kinds = store.queryByKind(0);
+    expect(kinds).toHaveLength(1);
+    expect(kinds[0]?.content).toBe('new');
   });
 });
 
@@ -366,7 +376,7 @@ describe('watch', () => {
     const note = event({ id: '9'.repeat(64) });
     store.ingest([note], 'wss://a/');
 
-    expect(watcher.onIngest).toHaveBeenCalledWith([eventKey(note.id)]);
+    expect(watcher.onIngest).toHaveBeenCalledWith([eventKey(note.id)], [note]);
     expect(watcher.onClear).not.toHaveBeenCalled();
   });
 

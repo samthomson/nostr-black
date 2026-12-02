@@ -6,15 +6,17 @@ import { store } from '@/data/store';
 import { KIND_PRIVATE_NOTE, KIND_PRIVATE_REPLY, aliasOf, noteIdOf, type OpenedNote, type Rumor } from '@/lib/feedEncryption';
 import {
   collapseNotes,
-  conversationOn,
+  conversationsOn,
   tryOpenNote,
   tryOpenReply,
   type Conversation,
   type OpenedReply,
 } from '@/lib/feedEncryptionRead';
+import { sessionCache, type SessionCache } from '@/lib/sessionCache';
 import { isPending, useEntity } from './useEntity';
 import { useConnections } from './useConnections';
 import { useSessionKey } from './useSessionKey';
+import { useRelevantIngest } from './useRelevantIngest';
 
 export interface PrivatePost {
   note: OpenedNote;
@@ -45,13 +47,12 @@ const samePosts = (a: readonly PrivatePost[], b: readonly PrivatePost[]): boolea
 
 /** Decrypted notes and rumors, cached per event id — immutable once
  * opened, so each event decrypts once per session key. Memory only. */
-interface DecryptCache {
-  sk: string;
+interface OpenedRecords {
   notes: Map<string, OpenedNote>;
   replies: Map<string, Rumor>;
 }
 
-const openNoteCached = (cache: DecryptCache, sk: Uint8Array, event: NostrEvent): OpenedNote | undefined => {
+const openNoteCached = (cache: OpenedRecords, sk: Uint8Array, event: NostrEvent): OpenedNote | undefined => {
   const hit = cache.notes.get(event.id);
   if (hit) return hit;
   const opened = tryOpenNote(sk, event);
@@ -59,7 +60,7 @@ const openNoteCached = (cache: DecryptCache, sk: Uint8Array, event: NostrEvent):
   return opened;
 };
 
-const openReplyCached = (cache: DecryptCache, cek: Uint8Array, event: NostrEvent): Rumor | undefined => {
+const openReplyCached = (cache: OpenedRecords, cek: Uint8Array, event: NostrEvent): Rumor | undefined => {
   const key = `${bytesToHex(cek)}:${event.id}`;
   const hit = cache.replies.get(key);
   if (hit) return hit;
@@ -108,34 +109,30 @@ export const usePrivateFeed = (): PrivateFeed => {
     'interactive',
   );
 
-  const decryptCache = useRef<DecryptCache>({ sk: '', notes: new Map(), replies: new Map() });
+  const decryptCache = useRef<SessionCache<OpenedRecords>>({ sk: '', data: { notes: new Map(), replies: new Map() } });
   const postsCache = useRef<PrivatePost[]>([]);
 
-  const subscribe = useCallback(
-    (onChange: () => void) =>
-      store.watch({
-        onIngest: () => onChange(),
-        onClear: () => onChange(),
-      }),
+  const isRelevant = useCallback(
+    (events: readonly NostrEvent[]) =>
+      events.some((e) => e.kind === KIND_PRIVATE_NOTE || e.kind === KIND_PRIVATE_REPLY),
     [],
   );
+  const subscribe = useRelevantIngest(isRelevant);
 
   const snapshot = useCallback((): PrivatePost[] => {
     if (!sk) return EMPTY_POSTS;
-    const sessionKey = bytesToHex(sk);
-    if (decryptCache.current.sk !== sessionKey) {
-      decryptCache.current = { sk: sessionKey, notes: new Map(), replies: new Map() };
-    }
-    const cache = decryptCache.current;
-
+    const cache = sessionCache(decryptCache, sk, () => ({ notes: new Map(), replies: new Map() }));
     const notes = collapseNotes(
       store.queryByKind(KIND_PRIVATE_NOTE)
         .map((event) => openNoteCached(cache, sk, event))
         .filter((note): note is OpenedNote => note !== undefined),
     );
-    const conversationEvents = store.queryByKind(KIND_PRIVATE_REPLY);
-    const next = notes.map((note) =>
-      postFrom(note, conversationOn(note, conversationEvents, (cek, event) => openReplyCached(cache, cek, event))));
+    const conversations = conversationsOn(
+      notes,
+      store.queryByKind(KIND_PRIVATE_REPLY),
+      (cek, event) => openReplyCached(cache, cek, event),
+    );
+    const next = notes.map((note, i) => postFrom(note, conversations[i]));
 
     if (samePosts(postsCache.current, next)) return postsCache.current;
     postsCache.current = next;

@@ -1,3 +1,4 @@
+import { useAction } from '@/hooks/useAction';
 import { getPublicKey } from 'nostr-tools';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { useSessionKey } from '@/data/hooks/useSessionKey';
@@ -257,5 +258,17 @@ export const usePrivateActions = () => {
     );
   };
 
-  return { sk, dialog, post, reply, react, edit, editReply, remove };
+  // Stable identities: memoized note components take these as props on
+  // every surface, and would re-render on every parent render if the
+  // closures churned.
+  return {
+    sk,
+    dialog,
+    post: useAction(post),
+    reply: useAction(reply),
+    react: useAction(react),
+    edit: useAction(edit),
+    editReply: useAction(editReply),
+    remove: useAction(remove),
+  };
 };

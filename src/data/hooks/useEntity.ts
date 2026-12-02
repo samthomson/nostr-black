@@ -71,11 +71,20 @@ export const useEntities = (
 
   const subscribe = useCallback(
     (onChange: () => void) => {
-      const unsubscribes = keysOf(type, joined).map(({ key }) =>
-        store.subscribe(key, () => {
-          version.current += 1;
+      // Every member entity notifies separately; one ingest batch can
+      // touch many keys. Coalesce the bumps so one batch costs one
+      // onChange — and one Map rebuild — instead of one per key.
+      let scheduled = false;
+      const bump = () => {
+        version.current += 1;
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
           onChange();
-        }));
+        });
+      };
+      const unsubscribes = keysOf(type, joined).map(({ key }) => store.subscribe(key, bump));
       return () => {
         for (const unsubscribe of unsubscribes) unsubscribe();
       };

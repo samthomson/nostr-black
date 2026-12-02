@@ -1,4 +1,4 @@
-import { useCallback, useSyncExternalStore } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { store, eventKey } from '@/data/store';
 import { getEventRoute, type TransportRoute } from '@/net/net';
 
@@ -24,8 +24,17 @@ export const useProvenance = (id: string): Provenance => {
 
   const state = useSyncExternalStore(subscribe, snapshot, snapshot);
 
+  // Copy-on-change: the store keeps `foundOn` referentially stable until a
+  // relay actually adds to it, so keying the defensive copy on the store
+  // array's identity gives callers one stable reference per content —
+  // instead of a fresh array every render.
+  const foundOn = useMemo(
+    () => state.foundOn ? [...state.foundOn] : undefined,
+    [state.foundOn],
+  );
+
   return {
-    foundOn: state.foundOn ? [...state.foundOn] : undefined,
+    foundOn,
     route: state.event ? getEventRoute(state.event) : undefined,
   };
 };

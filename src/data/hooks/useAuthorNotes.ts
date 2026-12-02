@@ -4,6 +4,7 @@ import { store } from '@/data/store';
 import { FEED_KINDS } from '@/data/feed/spec';
 import { AUTHOR_NOTES_LIMIT } from '@/data/scheduler';
 import { isPending, useEntity } from './useEntity';
+import { useRelevantIngest } from './useRelevantIngest';
 import { useRelayList } from './useProfile';
 
 const sameIds = (a: readonly NostrEvent[], b: readonly NostrEvent[]): boolean =>
@@ -28,14 +29,13 @@ export const useAuthorNotes = (
   );
   const cache = useRef<NostrEvent[]>([]);
 
-  const subscribe = useCallback(
-    (onChange: () => void) =>
-      store.watch({
-        onIngest: () => onChange(),
-        onClear: () => onChange(),
-      }),
-    [],
+  const isRelevant = useCallback(
+    (events: readonly NostrEvent[]) =>
+      pubkey !== undefined
+      && events.some((e) => e.pubkey === pubkey && FEED_KINDS.includes(e.kind)),
+    [pubkey],
   );
+  const subscribe = useRelevantIngest(isRelevant);
 
   const snapshot = useCallback((): NostrEvent[] => {
     if (!pubkey) return [];

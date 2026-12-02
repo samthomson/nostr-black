@@ -74,7 +74,7 @@ export interface TimeRange {
 }
 
 export interface StoreWatcher {
-  onIngest(keys: readonly EntityKey[]): void;
+  onIngest(keys: readonly EntityKey[], events: readonly NostrEvent[]): void;
   onClear(): void;
 }
 
@@ -149,6 +149,23 @@ export const createStore = (): EventStore => {
   const refs = new Map<string, Set<string>>();
   /** replaceable:kind:pubkey → every version seen, newest-first. */
   const replaceableHistory = new Map<EntityKey, NostrEvent[]>();
+  /** kind → the events currently stored under it, by object identity —
+   * the id alias stores the same object, so it adds nothing. Replaces
+   * the O(store) scan `queryByKind` used to pay per call. */
+  const byKind = new Map<number, Set<NostrEvent>>();
+
+  const indexKind = (event: NostrEvent): void => {
+    const set = byKind.get(event.kind) ?? new Set<NostrEvent>();
+    set.add(event);
+    byKind.set(event.kind, set);
+  };
+
+  const unindexKind = (event: NostrEvent): void => {
+    const set = byKind.get(event.kind);
+    if (!set) return;
+    set.delete(event);
+    if (set.size === 0) byKind.delete(event.kind);
+  };
   /** A kind 5 removes its targets from the store — we published the
    * deletion request, so we drop our copy. Relays are the source of
    * truth: if a later query serves the event again, it re-enters the
@@ -160,6 +177,9 @@ export const createStore = (): EventStore => {
       const victim = entities.get(eventKey(target))?.event;
       if (victim && victim.pubkey === event.pubkey) {
         entities.delete(eventKey(target));
+        // Only regular events live solely at their id key; a replaceable's
+        // kind-key copy survives deletion, so it stays in the index.
+        if (keyForEvent(victim) === eventKey(target)) unindexKind(victim);
         changed.add(eventKey(target));
       }
     }
@@ -174,9 +194,9 @@ export const createStore = (): EventStore => {
     }
   };
 
-  const notifyIngest = (keys: readonly EntityKey[]): void => {
+  const notifyIngest = (keys: readonly EntityKey[], accepted: readonly NostrEvent[]): void => {
     if (keys.length === 0) return;
-    for (const watcher of [...watchers]) watcher.onIngest(keys);
+    for (const watcher of [...watchers]) watcher.onIngest(keys, accepted);
   };
 
   const indexRefs = (event: NostrEvent): EntityKey[] => {
@@ -229,6 +249,9 @@ export const createStore = (): EventStore => {
     const merged = current?.event?.id === event.id
       ? [...new Set([...(current.foundOn ?? []), ...foundOn])]
       : [...foundOn];
+    // A superseded copy leaves the kind index; the incoming one joins it.
+    if (current?.event) unindexKind(current.event);
+    indexKind(event);
 
     entities.set(key, {
       event,
@@ -256,6 +279,7 @@ export const createStore = (): EventStore => {
 
   const ingest = (events: readonly NostrEvent[], from: string): void => {
     const changed = new Set<EntityKey>();
+    const accepted: NostrEvent[] = [];
 
     const refTargets = new Set<EntityKey>();
 
@@ -265,17 +289,19 @@ export const createStore = (): EventStore => {
       const result = put(event, [from], entities.get(keyForEvent(event)));
       if (!result) continue;
       changed.add(result.key);
+      accepted.push(event);
       for (const ref of result.refs) refTargets.add(ref);
       applyDeletion(event, changed);
     }
 
     notify(changed);
     notify(refTargets);
-    notifyIngest([...changed]);
+    notifyIngest([...changed], accepted);
   };
 
   const ingestTentative = (events: readonly NostrEvent[]): void => {
     const changed = new Set<EntityKey>();
+    const accepted: NostrEvent[] = [];
     const refTargets = new Set<EntityKey>();
 
     for (const event of events) {
@@ -283,12 +309,13 @@ export const createStore = (): EventStore => {
       const result = put(event, [], entities.get(keyForEvent(event)), true);
       if (!result) continue;
       changed.add(result.key);
+      accepted.push(event);
       for (const ref of result.refs) refTargets.add(ref);
     }
 
     notify(changed);
     notify(refTargets);
-    notifyIngest([...changed]);
+    notifyIngest([...changed], accepted);
   };
 
   const restore = (records: readonly { event: NostrEvent; foundOn: readonly string[] }[]): void => {
@@ -335,6 +362,7 @@ export const createStore = (): EventStore => {
     entities.clear();
     refs.clear();
     replaceableHistory.clear();
+    byKind.clear();
     notify(held);
     for (const watcher of [...watchers]) watcher.onClear();
   };
@@ -378,18 +406,7 @@ export const createStore = (): EventStore => {
       return out.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1));
     },
 
-    queryByKind: (kind) => {
-      const out: NostrEvent[] = [];
-      const seen = new Set<string>();
-      for (const { event } of entities.values()) {
-        // one event can live at two keys (addressable + its id alias)
-        if (event?.kind === kind && !seen.has(event.id)) {
-          seen.add(event.id);
-          out.push(event);
-        }
-      }
-      return out;
-    },
+    queryByKind: (kind) => [...(byKind.get(kind) ?? [])],
     summary: () => {
       let events = 0;
       let replaceable = 0;

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { nip19 } from 'nostr-tools';
 import { Note, ReplyCount } from '@/components/Note';
@@ -25,7 +25,7 @@ import { cn } from '@/lib/utils';
  * dialog point at the wrapper — the event relays actually hold. Media
  * tags on the item's rumor render as decrypted images under the body.
  */
-export const PrivateItem = ({
+const PrivateItemImpl = ({
   rumor,
   wrapper,
   replyCek,
@@ -66,17 +66,37 @@ export const PrivateItem = ({
   const { foundOn, route } = useProvenance(wrapper.id);
   const { user } = useCurrentUser();
   const { config } = useAppContext();
-  const reactions = reactionsTo(conversation, rumor.id);
+  const reactions = useMemo(() => reactionsTo(conversation, rumor.id), [conversation, rumor.id]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [openMedia, setOpenMedia] = useState<number | null>(null);
   const chain = versions ?? [];
   const edited = chain.length > 1;
+  const openHistory = useMemo(
+    () => (edited ? () => setHistoryOpen(true) : undefined),
+    [edited],
+  );
+  const images = useMemo(() => mediaImagesOf(rumor), [rumor]);
   // The lightbox set: this item's images that have decrypted this
-  // session, in tag order — read at render, so a fresh decrypt rerenders
-  // the whole item and the modal picks the url up.
-  const decryptedImages = mediaImagesOf(rumor)
+  // session, in tag order — read at render, NOT memoized: the decrypt
+  // cache mutates outside React. Under memo the item no longer re-renders
+  // when a decrypt lands, so the open handlers resolve against the live
+  // cache at click time instead of trusting this render-time list.
+  const decryptedImages = images
     .map((image) => decryptedUrlOf(image.x))
     .filter((u): u is string => !!u);
+
+  /** The lightbox index for a url, resolved against the live decrypt
+   * cache at click time — the render-time list above can lag a decrypt
+   * that landed after this item last rendered. */
+  const openMediaAt = (blobUrl: string): void => {
+    const live = images
+      .map((image) => decryptedUrlOf(image.x))
+      .filter((u): u is string => !!u);
+    // Unreachable unless the cache dropped the url between rendering it
+    // inline and this click; the inline image stays visible either way.
+    const index = live.indexOf(blobUrl);
+    if (index !== -1) setOpenMedia(index);
+  };
 
   return (
     <>
@@ -91,17 +111,16 @@ export const PrivateItem = ({
         onEdit={onEdit}
         onDelete={onDelete}
         edited={edited}
-        onEditHistory={edited ? () => setHistoryOpen(true) : undefined}
+        onEditHistory={openHistory}
       >
         {(() => {
-          const images = mediaImagesOf(rumor);
           if (images.length === 0) return null;
           if (images.length === 1) {
             return (
               <div className="space-y-1 pt-1">
                 <PrivateMedia
                   image={images[0]!}
-                  onOpen={(blobUrl) => setOpenMedia(decryptedImages.indexOf(blobUrl))}
+                  onOpen={openMediaAt}
                 />
               </div>
             );
@@ -109,7 +128,11 @@ export const PrivateItem = ({
           return (
             <PrivateMediaCarousel
               images={images}
-              onOpen={(index) => setOpenMedia(index)}
+              onOpen={(index) => {
+                const image = images[index];
+                const url = image && decryptedUrlOf(image.x);
+                if (url) openMediaAt(url);
+              }}
             />
           );
         })()}
@@ -158,6 +181,10 @@ export const PrivateItem = ({
     </>
   );
 };
+
+/** Memoized: the item re-renders only when its note, conversation, or a
+ * handler actually changes — not when the page around the list does. */
+export const PrivateItem = memo(PrivateItemImpl);
 
 export const ReplyComposer = ({
   parent,
@@ -217,6 +244,62 @@ export const ReplyComposer = ({
   );
 };
 
+/** One indented reply: its derivations (version chain, the note/conversation
+ * bindings for open/react/edit) are memoized so the reply list holds still
+ * while anything above it re-renders. */
+const SealedReply = memo(function SealedReply({
+  note,
+  reply,
+  conversation,
+  pending,
+  anchored,
+  onOpenReply,
+  onReact,
+  onEditReply,
+}: {
+  note: OpenedNote;
+  reply: OpenedReply;
+  conversation: Conversation;
+  pending?: boolean;
+  anchored?: boolean;
+  onOpenReply?: (reply: OpenedReply) => void;
+  onReact?: (parent: OpenedNote, target: Rumor, conversation: Conversation, emoji: string) => void;
+  onEditReply?: (parent: OpenedNote, reply: OpenedReply, content: string) => void;
+}) {
+  const versions = useMemo(
+    () => [...(reply.history?.map((h) => h.rumor) ?? []), reply.rumor],
+    [reply],
+  );
+  const openReply = useMemo(
+    () => (onOpenReply ? () => onOpenReply(reply) : undefined),
+    [onOpenReply, reply],
+  );
+  const reactTo = useMemo(
+    () => (onReact ? (target: Rumor, emoji: string) => onReact(note, target, conversation, emoji) : undefined),
+    [onReact, note, conversation],
+  );
+  const editReplyContent = useMemo(
+    () => (onEditReply ? (content: string) => onEditReply(note, reply, content) : undefined),
+    [onEditReply, note, reply],
+  );
+  return (
+    <div className="space-y-3">
+      <PrivateItem
+        rumor={reply.rumor}
+        wrapper={reply.wrapper}
+        replyCek={note.replyCek}
+        conversation={conversation}
+        versions={versions}
+        pending={pending}
+        anchored={anchored}
+        onOpen={openReply}
+        onReact={reactTo}
+        onEdit={editReplyContent}
+      />
+    </div>
+  );
+});
+
 /**
  * The sealed replies of one note plus its composer — the exact list the
  * thread page indents under the root and the panes show on their own,
@@ -240,27 +323,24 @@ export const SealedReplies = ({
   /** Counts show their loading state until the conversation arrives. */
   pending?: boolean;
   onReply: (parent: OpenedNote, content: string, media?: readonly StagedImage[], previews?: readonly string[]) => void;
-  onReact?: (parent: OpenedNote, target: Rumor, emoji: string) => void;
+  onReact?: (parent: OpenedNote, target: Rumor, conversation: Conversation, emoji: string) => void;
   onEditReply?: (parent: OpenedNote, reply: OpenedReply, content: string) => void;
   anchorId?: string;
   onOpenReply?: (reply: OpenedReply) => void;
 }) => (
   <>
     {replies.map((reply) => (
-      <div key={reply.wrapper.id} className="space-y-3">
-        <PrivateItem
-          rumor={reply.rumor}
-          wrapper={reply.wrapper}
-          replyCek={note.replyCek}
-          conversation={conversation}
-          versions={[...(reply.history?.map((h) => h.rumor) ?? []), reply.rumor]}
-          pending={pending}
-          anchored={anchorId !== undefined ? anchorId === reply.rumor.id : undefined}
-          onOpen={onOpenReply ? () => onOpenReply(reply) : undefined}
-          onReact={onReact ? (target, emoji) => onReact(note, target, emoji) : undefined}
-          onEdit={onEditReply ? (content) => onEditReply(note, reply, content) : undefined}
-        />
-      </div>
+      <SealedReply
+        key={reply.wrapper.id}
+        note={note}
+        reply={reply}
+        conversation={conversation}
+        pending={pending}
+        anchored={anchorId !== undefined ? anchorId === reply.rumor.id : undefined}
+        onOpenReply={onOpenReply}
+        onReact={onReact}
+        onEditReply={onEditReply}
+      />
     ))}
     <ReplyComposer parent={note} onReply={onReply} />
   </>
@@ -274,7 +354,7 @@ export const SealedReplies = ({
  * through the same Note component the public feed uses, its media tags
  * as decrypted images under the body.
  */
-export const PrivateNote = ({
+const PrivateNoteImpl = ({
   note,
   history,
   replies,
@@ -297,37 +377,59 @@ export const PrivateNote = ({
   /** Counts show their loading state until the conversation arrives. */
   pending?: boolean;
   onReply: (parent: OpenedNote, content: string, media?: readonly StagedImage[], previews?: readonly string[]) => void;
-  onReact?: (parent: OpenedNote, target: Rumor, emoji: string) => void;
+  onReact?: (parent: OpenedNote, target: Rumor, conversation: Conversation, emoji: string) => void;
   onEdit?: (parent: OpenedNote, content: string) => void;
   onEditReply?: (parent: OpenedNote, reply: OpenedReply, content: string) => void;
   onDelete?: (parent: OpenedNote, history: readonly OpenedNote[]) => void;
-}) => (
-  <div className="space-y-3">
-    <PrivateItem
-      rumor={note.rumor}
-      wrapper={note.wrapper}
-      replyCek={note.replyCek}
-      conversation={conversation}
-      versions={history.map((h) => h.rumor)}
-      replyCount={replies.length}
-      noteHref={open ? undefined : `/private-feed/${nip19.neventEncode({ id: note.rumor.id, author: note.rumor.pubkey, relays: [] })}`}
-      pending={pending}
-      onReact={onReact ? (target, emoji) => onReact(note, target, emoji) : undefined}
-      onEdit={onEdit ? (content) => onEdit(note, content) : undefined}
-      onDelete={onDelete ? () => onDelete(note, history) : undefined}
-    />
-    {open && (
-      <div className="space-y-3 border-l pl-3">
-        <SealedReplies
-          note={note}
-          replies={replies}
-          conversation={conversation}
-          pending={pending}
-          onReply={onReply}
-          onReact={onReact}
-          onEditReply={onEditReply}
-        />
-      </div>
-    )}
-  </div>
-);
+}) => {
+  // Stable bindings: the handlers handed to the memoized item below keep
+  // their identity across re-renders, and the conversation rides along
+  // here — callers pass the raw action, this component owns the binding.
+  const versions = useMemo(() => history.map((h) => h.rumor), [history]);
+  const reactTo = useMemo(
+    () => (onReact ? (target: Rumor, emoji: string) => onReact(note, target, conversation, emoji) : undefined),
+    [onReact, note, conversation],
+  );
+  const editContent = useMemo(
+    () => (onEdit ? (content: string) => onEdit(note, content) : undefined),
+    [onEdit, note],
+  );
+  const removeNote = useMemo(
+    () => (onDelete ? () => onDelete(note, history) : undefined),
+    [onDelete, note, history],
+  );
+  return (
+    <div className="space-y-3">
+      <PrivateItem
+        rumor={note.rumor}
+        wrapper={note.wrapper}
+        replyCek={note.replyCek}
+        conversation={conversation}
+        versions={versions}
+        replyCount={replies.length}
+        noteHref={open ? undefined : `/private-feed/${nip19.neventEncode({ id: note.rumor.id, author: note.rumor.pubkey, relays: [] })}`}
+        pending={pending}
+        onReact={reactTo}
+        onEdit={editContent}
+        onDelete={removeNote}
+      />
+      {open && (
+        <div className="space-y-3 border-l pl-3">
+          <SealedReplies
+            note={note}
+            replies={replies}
+            conversation={conversation}
+            pending={pending}
+            onReply={onReply}
+            onReact={onReact}
+            onEditReply={onEditReply}
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+/** Memoized list item: re-renders only when its post data or handlers
+ * change — typing in the page composer stops at the page boundary. */
+export const PrivateNote = memo(PrivateNoteImpl);

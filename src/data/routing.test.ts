@@ -198,16 +198,16 @@ describe('engagement', () => {
     { id: 'note2', foundOn: ['wss://two/'] },
   ];
 
-  it('asks each relay only about the notes it served', () => {
+  it('gives every relay in the union the full target set', () => {
     const plan = relayPlan({ kind: 'engagement', targets }, ctx());
     const groups = plan.tiers[0].groups;
-    expect(groups.get('wss://one/')).toEqual(['note1']);
-    expect([...groups.get('wss://two/')!].sort()).toEqual(['note1', 'note2']);
+    expect(groups.get('wss://one/')).toEqual(['note1', 'note2']);
+    expect(groups.get('wss://two/')).toEqual(['note1', 'note2']);
   });
 
   it('does not reach for discovery or our own relays', () => {
     const plan = relayPlan({ kind: 'engagement', targets }, ctx({ myRelays: [entry('wss://mine/')] }));
-    expect(flattenPlan(plan)).toEqual(['wss://two/', 'wss://one/']);
+    expect(flattenPlan(plan)).toEqual(['wss://one/', 'wss://two/']);
   });
 
   it('adds the root author’s inbox only when a thread is opened', () => {

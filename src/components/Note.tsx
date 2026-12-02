@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { nowSec } from '@/lib/timestamp';
 import { Link, useNavigate } from 'react-router-dom';
 import { finalizeEvent, getPublicKey, nip10 } from 'nostr-tools';
@@ -147,10 +147,10 @@ const MediaItem = ({ url, alt, onOpen, tile = false }: { url: string; alt: strin
     <div ref={ref}>
       {onOpen ? (
         <LightboxTrigger label="open image" onOpen={onOpen} className="w-full">
-          <img src={src} alt={alt} className={frame} />
+          <img src={src} alt={alt} className={frame} loading="lazy" decoding="async" />
         </LightboxTrigger>
       ) : (
-        <img src={src} alt={alt} className={frame} />
+        <img src={src} alt={alt} className={frame} loading="lazy" decoding="async" />
       )}
     </div>
   );
@@ -579,7 +579,7 @@ const scrollCardToTop = (card: HTMLElement, durationMs = 550): void => {
   requestAnimationFrame(step);
 };
 
-export const Note = ({ event, wrapper, foundOn, route, linkReplies = true, showContext = true, clamp = true, onReplies, onOpen, anchored, replyCek, onEdit, onDelete, edited = false, onEditHistory, children }: {
+const NoteImpl = ({ event, wrapper, foundOn, route, linkReplies = true, showContext = true, clamp = true, onReplies, onOpen, anchored, replyCek, onEdit, onDelete, edited = false, onEditHistory, children }: {
   event: NostrEvent | Rumor;
   /** Present when the item is private: the kind 1370/1470 wrapper. */
   wrapper?: NostrEvent;
@@ -728,7 +728,10 @@ export const Note = ({ event, wrapper, foundOn, route, linkReplies = true, showC
     setEditing(false);
   };
   const navigate = useNavigate();
-  const selfHref = eventHref(event.id, event.pubkey, foundOnRelays ?? []);
+  const selfHref = useMemo(
+    () => eventHref(event.id, event.pubkey, foundOnRelays ?? []),
+    [event.id, event.pubkey, foundOnRelays],
+  );
   // Column opening: an explicit onOpen wins (a pane's replies name their
   // depth); otherwise a public note inside the column system opens one,
   // and only where panes fit — mobile keeps navigating as before. With
@@ -783,11 +786,17 @@ export const Note = ({ event, wrapper, foundOn, route, linkReplies = true, showC
   };
   const isAnchored = anchored ?? (!onOpen && !!stack && stack.columns[0]?.id === event.id);
   const displayName = metadata?.display_name || metadata?.name;
-  const npub = npubOf(event.pubkey);
+  const npub = useMemo(() => npubOf(event.pubkey), [event.pubkey]);
   const href = profileHref(event.pubkey);
-  const embedded = repostedEvent(event);
-  const media = mediaUrls(event);
-  const allMedia = [...media, ...(embedded ? mediaUrls(embedded) : [])];
+  // Derived per-event work — memoized on the event reference so the
+  // common re-render (same event, new sibling churn) never re-parses
+  // the repost JSON, re-extracts media, or re-runs nip10.
+  const embedded = useMemo(() => repostedEvent(event), [event]);
+  const media = useMemo(() => mediaUrls(event), [event]);
+  const allMedia = useMemo(
+    () => [...media, ...(embedded ? mediaUrls(embedded) : [])],
+    [media, embedded],
+  );
   // Reposts (6/16) have no body of their own: the content is the embedded
   // note (or empty), and the e tag points at the reposted note — never a
   // reply parent. The reposted author rides the p tag (NIP-18).
@@ -801,30 +810,41 @@ export const Note = ({ event, wrapper, foundOn, route, linkReplies = true, showC
   // Longform preview: the markdown stripped to prose, clamped like any
   // other note (fade + read more). The title renders as a heading and
   // the cover lands in the media grid.
-  const renderedText = isRepost ? '' : (event.kind === 30023 ? stripMd(event.content) : event.content);
-  const clampable = clamp &&
-    !isRepost && (renderedText.length > CLAMP_THRESHOLD || allMedia.length > IMAGE_CLAMP_COUNT);
+  const renderedText = useMemo(
+    () => isRepost ? '' : (event.kind === 30023 ? stripMd(event.content) : event.content),
+    [event, isRepost],
+  );
+  const clampable = useMemo(
+    () => clamp && !isRepost && (renderedText.length > CLAMP_THRESHOLD || allMedia.length > IMAGE_CLAMP_COUNT),
+    [clamp, isRepost, renderedText, allMedia],
+  );
   const kindLabel = KIND_LABELS[event.kind];
   const quoteTag = !isRepost ? event.tags.find(([n]) => n === 'q') : undefined;
   const quotedId = quoteTag?.[1];
   const quotedAuthor = quoteTag?.[3];
-  const quotedRelays = quoteTag?.[2] ? [quoteTag[2]] : [];
+  const quotedRelays = useMemo(() => quoteTag?.[2] ? [quoteTag[2]] : [], [quoteTag]);
   const quotedViaTag = quoteTag !== undefined;
   // A reply carries its parent in e tags — nip10.parse resolves root/reply
   // markers (and legacy positional tags). The replied-to *person* is the
   // author of the reply-target event — never "last p tag" (p tags are
   // unordered; reverse-iteration often puts the thread OP last).
-  const nip10Ref = !isRepost && !quotedViaTag && !isPrivate ? nip10.parse(event) : undefined;
+  const nip10Ref = useMemo(
+    () => !isRepost && !quotedViaTag && !isPrivate ? nip10.parse(event) : undefined,
+    [event, isRepost, quotedViaTag, isPrivate],
+  );
   const parentId = nip10Ref?.reply?.id ?? nip10Ref?.root?.id;
   const taggedAuthor =
     nip10Ref?.reply?.author
     ?? (nip10Ref?.profiles?.length === 1 ? nip10Ref.profiles[0].pubkey : undefined);
   // Parent routing: the e-tag relay hint first, then wherever this very
   // note was served from — a reply usually lives beside its parent.
-  const parentHints = [
-    ...(nip10Ref?.reply?.relays ?? nip10Ref?.root?.relays ?? []),
-    ...(foundOnRelays ?? []),
-  ];
+  const parentHints = useMemo(
+    () => [
+      ...(nip10Ref?.reply?.relays ?? nip10Ref?.root?.relays ?? []),
+      ...(foundOnRelays ?? []),
+    ],
+    [nip10Ref, foundOnRelays],
+  );
   const feed = useEngagementFeed(isPrivate ? undefined : event.id);
   const reposted = !!user && feed.reposts.some((r) => r.pubkey === user.pubkey);
   const reacted = !!user && feed.reactions.some((r) => r.pubkey === user.pubkey);
@@ -1143,3 +1163,8 @@ export const Note = ({ event, wrapper, foundOn, route, linkReplies = true, showC
     </Card>
   );
 };
+
+/** Memoized: a note re-renders only when its own inputs change — the
+ * event, its provenance, or a handler — never because a sibling in the
+ * feed or the page around it did. */
+export const Note = memo(NoteImpl);
