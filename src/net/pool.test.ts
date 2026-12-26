@@ -241,6 +241,53 @@ describe('relay connection pool', () => {
     lease.release();
   });
 
+  it('frees a full pool by cutting off a preemptible request before a pinned one', async () => {
+    setMaxConnections(2);
+    const pinned = noopHandlers();
+    const background = noopHandlers();
+    await leaseRelay('wss://pinned/', 's', handlersFor(pinned));
+    await leaseRelay('wss://background/', 's', handlersFor(background), { preemptible: true });
+
+    await leaseRelay('wss://third/', 's', handlersFor(noopHandlers()));
+
+    expect(background.disconnects).toEqual(['preempted']);
+    expect(pinned.disconnects).toEqual([]);
+    expect(poolStatus().map((p) => p.url).sort()).toEqual(['wss://pinned/', 'wss://third/']);
+  });
+
+  it('prefers an idle connection over cutting a preemptible one off', async () => {
+    setMaxConnections(2);
+    const idle = await leaseRelay('wss://idle/', 's', handlersFor(noopHandlers()));
+    const background = noopHandlers();
+    await leaseRelay('wss://background/', 's', handlersFor(background), { preemptible: true });
+    idle.release();
+    await tick();
+
+    await leaseRelay('wss://third/', 's', handlersFor(noopHandlers()));
+
+    expect(background.disconnects).toEqual([]);
+    expect(poolStatus().map((p) => p.url).sort()).toEqual(['wss://background/', 'wss://third/']);
+  });
+
+  it('never cuts off a request that did not offer', async () => {
+    setMaxConnections(2);
+    const a = await leaseRelay('wss://a/', 's', handlersFor(noopHandlers()));
+    const b = await leaseRelay('wss://b/', 's', handlersFor(noopHandlers()));
+    void b;
+
+    let settled = false;
+    const pending = leaseRelay('wss://c/', 's', handlersFor(noopHandlers())).then((l) => {
+      settled = true;
+      return l;
+    });
+    await tick();
+    expect(settled).toBe(false);
+    expect(poolStatus().map((p) => p.url).sort()).toEqual(['wss://a/', 'wss://b/']);
+
+    a.release();
+    (await pending).release();
+  });
+
   it('tells every subscription when the socket dies', async () => {
     const a = noopHandlers();
     const b = noopHandlers();

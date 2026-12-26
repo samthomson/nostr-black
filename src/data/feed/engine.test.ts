@@ -2,9 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NostrEvent, NostrFilter } from '@nostrify/nostrify';
 import type { RelayResult } from '@/net/net';
 import type { RoutingContext } from '@/data/routing';
+import { MAX_FILTER_AUTHORS } from '@/data/routing';
 import { createStore } from '@/data/store';
-import { createSlotLimiter } from '@/data/slots';
-import { createFeedEngine, PAGE_LIMIT, type FeedEngine } from './engine';
+import { createSlotLimiter, type SlotLimiter } from '@/data/slots';
+import { createFeedEngine, PAGE_LIMIT, PROBE_LIMIT, REASKS, RECONCILE_MS, WAVE, type EngineDeps, type FeedEngine } from './engine';
 import type { FeedSpec } from './spec';
 
 const ALICE = 'a'.repeat(64);
@@ -34,11 +35,12 @@ interface FakeRelay {
 const build = (
   relays: Record<string, FakeRelay>,
   over: Partial<FeedSpec> = {},
-  deps: { pageWaitMs?: number } = {},
+  deps: { pageWaitMs?: number; query?: EngineDeps['query']; limiter?: SlotLimiter } = {},
 ) => {
   const store = createStore();
 
   const ctx: RoutingContext = {
+    mode: 'outbox',
     pubkey: 'e'.repeat(64),
     myRelays: [{ url: 'wss://mine/', read: true, write: true }],
     discovery: [],
@@ -50,7 +52,7 @@ const build = (
     },
   };
 
-  const query = vi.fn(async (url: string, filters: NostrFilter[]): Promise<RelayResult> => {
+  const fake = vi.fn(async (url: string, filters: NostrFilter[]): Promise<RelayResult> => {
     const relay = relays[url];
     const { until, since, limit = 100 } = filters[0];
 
@@ -74,12 +76,12 @@ const build = (
   const engine = createFeedEngine(spec, {
     target: store,
     context: () => ctx,
-    limiter: createSlotLimiter(),
-    query,
-    ...deps,
+    limiter: deps.limiter ?? createSlotLimiter(),
+    query: deps.query ?? fake,
+    pageWaitMs: deps.pageWaitMs,
   });
 
-  return { engine, store, query, ctx };
+  return { engine, store, query: fake, ctx };
 };
 
 const rendered = (engine: FeedEngine) =>
@@ -400,6 +402,27 @@ describe('hydrateFromStore', () => {
     expect(engine.getState().pending).toEqual([]);
   });
 
+  it('replaces the whole provisional stack with the first page that answers — nothing newer lands below a seed', async () => {
+    const { engine, store, query } = build({
+      'wss://a/': { events: [note(900), note(500)] },
+      'wss://b/': { events: [note(800)] },
+    });
+    store.ingest([note(500)], 'wss://disk/');
+    engine.hydrateFromStore();
+    // The poll reached one relay only, so its newer note stacks on the seed.
+    const answer = query.getMockImplementation()!;
+    query.mockImplementation(async (url, filters) =>
+      filters[0].since !== undefined && url === 'wss://b/' ? { url, events: [], eose: true } : answer(url, filters));
+    await engine.poll();
+    expect(rendered(engine)).toEqual([900, 500]);
+
+    // The next page answers from both: it replaces the stack, in order.
+    query.mockImplementation(answer);
+    await engine.loadMore();
+    expect(rendered(engine)).toEqual([900, 800, 500]);
+    expect(engine.getState().pages).toHaveLength(1);
+  });
+
   it('does nothing when the store has no matching notes', () => {
     const { engine } = build({ 'wss://a/': { events: [] } });
     expect(engine.hydrateFromStore()).toBe(false);
@@ -495,14 +518,11 @@ describe('page wait', () => {
     }
   });
 
-  it('rebuilds the first page when a late outbox has more recent notes', async () => {
+  it('buffers a first-wave straggler’s newer notes for the top instead of rewriting the page', async () => {
     vi.useFakeTimers();
     try {
       const { engine, query } = build(
-        {
-          'wss://a/': { events: [note(100), note(50)] },
-          'wss://b/': { events: [note(900, BOB), note(800, BOB)] },
-        },
+        { 'wss://a/': { events: [] }, 'wss://b/': { events: [] } },
         {},
         { pageWaitMs: 40 },
       );
@@ -520,41 +540,43 @@ describe('page wait', () => {
       expect(rendered(engine)).toEqual([100, 50]);
       expect(engine.getState().exhausted).toBe(false);
 
-      await vi.advanceTimersByTimeAsync(50);
+      // The straggler is not lost with the deadline: its notes land where their time puts them.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(rendered(engine)).toEqual([100, 50]);
+      expect(engine.getState().pending.map((e) => e.created_at)).toEqual([900, 800]);
+
+      engine.acceptPending();
       expect(rendered(engine)).toEqual([900, 800, 100, 50]);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('rebuilds the first page with notes that arrive after the wait', async () => {
+  it('slots a first-wave straggler’s notes into the page when their time is inside it', async () => {
     vi.useFakeTimers();
     try {
       const { engine, query } = build(
-        {
-          'wss://a/': { events: [note(500)] },
-          'wss://b/': { events: [note(900, BOB)] },
-        },
+        { 'wss://a/': { events: [] }, 'wss://b/': { events: [] } },
         {},
         { pageWaitMs: 40 },
       );
       query.mockImplementation(async (url) => {
         if (url === 'wss://b/') {
           await new Promise<void>((resolve) => setTimeout(resolve, 80));
-          return { url, events: [note(900, BOB)], eose: true };
+          return { url, events: [note(900, BOB), note(450, BOB)], eose: true };
         }
-        return { url, events: [note(500)], eose: true };
+        return { url, events: [note(500), note(400)], eose: true };
       });
 
       const done = engine.loadMore();
       await vi.advanceTimersByTimeAsync(50);
       await done;
-      expect(rendered(engine)).toEqual([500]);
-      expect(engine.getState().pending).toEqual([]);
+      expect(rendered(engine)).toEqual([500, 400]);
 
-      await vi.advanceTimersByTimeAsync(50);
-      expect(rendered(engine)).toEqual([900, 500]);
-      expect(engine.getState().pending).toEqual([]);
+      await vi.advanceTimersByTimeAsync(200);
+      // 450 belongs between its neighbours; 900 is newer than the top, so it waits behind the control.
+      expect(rendered(engine)).toEqual([500, 450, 400]);
+      expect(engine.getState().pending.map((e) => e.created_at)).toEqual([900]);
     } finally {
       vi.useRealTimers();
     }
@@ -597,5 +619,316 @@ describe('subscribers', () => {
     await engine.loadMore();
 
     expect(listener).not.toHaveBeenCalled();
+  });
+});
+
+describe('outbox waves', () => {
+  /** `count` relays, each declared by both authors, each serving `per`
+   * notes at timestamps of its own so pages never overlap across relays. */
+  const crowd = (count: number, per: number): Record<string, FakeRelay> =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [
+        `wss://r${String(i).padStart(2, '0')}/`,
+        { events: Array.from({ length: per }, (_, j) => note(100_000 - i * 100 - j, i % 2 ? ALICE : BOB)) },
+      ]),
+    );
+
+  const askedUrls = (query: { mock: { calls: [string, NostrFilter[]][] } }): string[] =>
+    [...new Set(query.mock.calls.map(([url]) => url))];
+
+  /** Lets every queued job send — background asks start in microtasks. */
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it('shows the page on the first wave alone, and still asks everyone else', async () => {
+    const { engine, query } = build(crowd(30, 5));
+
+    await engine.loadMore();
+    await settle();
+
+    expect(rendered(engine)).toHaveLength(PAGE_LIMIT);
+    // Nobody's relays are skipped for being past the first wave.
+    expect(askedUrls(query)).toHaveLength(30);
+  });
+
+  it('fills a short page in from everyone, by time', async () => {
+    vi.useFakeTimers();
+    try {
+      const { engine, query } = build(crowd(30, 1));
+
+      await engine.loadMore();
+      // The first wave's twelve made the page; the rest arrive in the background.
+      expect(rendered(engine)).toHaveLength(WAVE);
+
+      await vi.advanceTimersByTimeAsync(RECONCILE_MS + 1);
+      expect(askedUrls(query)).toHaveLength(30);
+      const times = rendered(engine);
+      expect(times).toHaveLength(30);
+      expect(times).toEqual([...times].sort((a, b) => b - a));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks relays that have served this feed ahead of ones that merely cover more authors', async () => {
+    const { engine, store, query, ctx } = build({
+      'wss://big/': { events: Array.from({ length: 20 }, (_, i) => note(900 - i)) },
+      'wss://proven/': { events: [note(500)] },
+    });
+    ctx.authorRelays = {
+      get: (pubkey) =>
+        pubkey === ALICE ? { read: [], write: ['wss://big/', 'wss://proven/'] }
+          : pubkey === BOB ? { read: [], write: ['wss://big/'] }
+            : undefined,
+    };
+    // 'proven' already served this feed once; 'big' covers both authors but never has.
+    store.ingest([note(500)], 'wss://proven/');
+
+    await engine.loadMore();
+
+    expect(query.mock.calls[0][0]).toBe('wss://proven/');
+  });
+
+  it('asks a relay that answered empty after every relay not yet asked', async () => {
+    const relays = { 'wss://barren/': { events: [] }, ...crowd(13, 20) };
+    const { engine, query } = build(relays);
+
+    await engine.loadMore();
+    await settle();
+    // Coverage ties; url order puts 'barren' in the first wave.
+    expect(askedUrls(query)[0]).toBe('wss://barren/');
+
+    query.mockClear();
+    await engine.loadMore();
+    // Everyone again — but 'barren' has served nothing, so it goes last.
+    const second = askedUrls(query);
+    expect(second).toHaveLength(14);
+    expect(second.at(-1)).toBe('wss://barren/');
+  });
+
+  it('asks everyone on a poll too, not a slice', async () => {
+    const { engine, query } = build(crowd(14, 5));
+    await engine.loadMore();
+    await settle();
+
+    query.mockClear();
+    await engine.poll();
+
+    expect(askedUrls(query)).toHaveLength(14);
+  });
+
+  it('reads a relay that never served anything with a small check, and not again on the next page', async () => {
+    const relays = { 'wss://barren/': { events: [] }, ...crowd(13, 5) };
+    const { engine, query } = build(relays);
+    await engine.loadMore();
+    await settle();
+
+    // Past the first wave it is only checked: enough to learn whether it carries anything.
+    query.mockClear();
+    await engine.loadMore();
+    await settle();
+    const checks = query.mock.calls.filter(([url]) => url === 'wss://barren/');
+    expect(checks).toHaveLength(1);
+    expect(checks[0]![1][0].limit).toBe(PROBE_LIMIT);
+
+    // An empty check is not repeated page after page; the relay is looked at again later.
+    query.mockClear();
+    await engine.loadMore();
+    await settle();
+    expect(askedUrls(query)).not.toContain('wss://barren/');
+  });
+
+  it('promotes a check that comes back full to a proper read, at once', async () => {
+    const { engine, query } = build(crowd(14, 5));
+    await engine.loadMore();
+    await settle();
+
+    // r12 and r13 sat past the first wave: a check of five each, then the full read.
+    for (const url of ['wss://r12/', 'wss://r13/']) {
+      expect(query.mock.calls.filter(([asked]) => asked === url).map(([, f]) => f[0].limit))
+        .toEqual([PROBE_LIMIT, PAGE_LIMIT]);
+    }
+    expect(askedUrls(query)).toHaveLength(14);
+  });
+
+  it('asks the configured list for everyone, in filters of MAX_FILTER_AUTHORS', async () => {
+    const authors = Array.from({ length: 450 }, (_, i) => i.toString(16).padStart(64, '0'));
+    const { engine, query, ctx } = build(
+      { 'wss://set-a/': { events: [] }, 'wss://set-b/': { events: [] } },
+      { authors: () => authors },
+    );
+    ctx.mode = 'hybrid';
+    ctx.discovery = ['wss://set-a/', 'wss://set-b/'];
+
+    await engine.loadMore();
+
+    expect(query.mock.calls.map(([url]) => url).sort()).toEqual(
+      ['wss://set-a/', 'wss://set-a/', 'wss://set-a/', 'wss://set-b/', 'wss://set-b/', 'wss://set-b/'],
+    );
+    const slices = [MAX_FILTER_AUTHORS, MAX_FILTER_AUTHORS, authors.length - 2 * MAX_FILTER_AUTHORS];
+    expect(query.mock.calls.map(([, filters]) => filters[0].authors?.length)).toEqual([...slices, ...slices]);
+    // Across the slices, every author is asked exactly once per relay.
+    const askedAuthors = query.mock.calls.flatMap(([, filters]) => filters[0].authors ?? []);
+    expect(askedAuthors).toHaveLength(authors.length * 2);
+    expect(new Set(askedAuthors).size).toBe(authors.length);
+  });
+});
+
+describe('filling in', () => {
+  /** One relay holding even timestamps, one holding odd ones that can be
+   * made to answer after the page has sealed. */
+  const transport = () => {
+    let delay = 0;
+    // Built once: a timestamp is always the same event, as on a real relay.
+    const evens = Array.from({ length: 100 }, (_, i) => note(1000 - 2 * i));
+    const odds = Array.from({ length: 100 }, (_, i) => note(999 - 2 * i, BOB));
+    const query = vi.fn(async (url: string, filters: NostrFilter[]): Promise<RelayResult> => {
+      const { until, limit = 100 } = filters[0];
+      const odd = url === 'wss://odd/';
+      if (odd && delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      const events = (odd ? odds : evens)
+        .filter((e) => until === undefined || e.created_at <= until)
+        .slice(0, limit);
+      return { url, events, eose: true };
+    });
+    return { query, delay: (ms: number) => { delay = ms; } };
+  };
+
+  it('slots a later page’s late answer in by time — nothing is cancelled', async () => {
+    vi.useFakeTimers();
+    try {
+      const net = transport();
+      const { engine } = build(
+        { 'wss://even/': { events: [] }, 'wss://odd/': { events: [] } },
+        {},
+        { query: net.query, pageWaitMs: 40 },
+      );
+      await engine.loadMore();
+      // Page one is whole: both relays answered inside the window.
+      const first = rendered(engine);
+      expect(first.slice(0, 4)).toEqual([1000, 999, 998, 997]);
+      expect(first).toEqual([...first].sort((a, b) => b - a));
+
+      // Page two: the odd relay misses the deadline.
+      net.delay(200);
+      const second = engine.loadMore();
+      await vi.advanceTimersByTimeAsync(40);
+      await second;
+      const sealed = engine.getState().pages[1]!.events.map((e) => e.created_at);
+      expect(sealed.every((t) => t % 2 === 0)).toBe(true);
+
+      // Its notes then slot in between their neighbours; the order is still time.
+      await vi.advanceTimersByTimeAsync(200 + RECONCILE_MS + 1);
+      const filled = engine.getState().pages[1]!.events.map((e) => e.created_at);
+      expect(filled.slice(0, 4)).toEqual([950, 949, 948, 947]);
+      expect(filled).toEqual([...filled].sort((a, b) => b - a));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks a relay again when its REQ is cut off before EOSE — twice more, then it waits for the next window', async () => {
+    let asks = 0;
+    const query = vi.fn(async (url: string, filters: NostrFilter[]): Promise<RelayResult> => {
+      const { until } = filters[0];
+      const events = [url === 'wss://flaky/' ? note(941, BOB, 'f'.repeat(64)) : note(500)]
+        .filter((e) => until === undefined || e.created_at <= until);
+      if (url === 'wss://flaky/') asks += 1;
+      // Cut off every time: what it had, and no EOSE.
+      return { url, events, eose: url !== 'wss://flaky/' };
+    });
+    const { engine } = build(
+      { 'wss://a/': { events: [] }, 'wss://flaky/': { events: [] } },
+      {},
+      { query },
+    );
+
+    await engine.loadMore();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(asks).toBe(1 + REASKS);
+    // What it did deliver is on screen, in time order.
+    expect(rendered(engine)).toEqual([941, 500]);
+  });
+
+  it('does not ask a relay again when it refused — only when it failed to finish', async () => {
+    let asks = 0;
+    const query = vi.fn(async (url: string, filters: NostrFilter[]): Promise<RelayResult> => {
+      const { until } = filters[0];
+      if (url !== 'wss://gated/') return { url, events: [note(500)].filter((e) => until === undefined || e.created_at <= until), eose: true };
+      asks += 1;
+      // CLOSED by the relay: asking again buys nothing.
+      return { url, events: [], eose: false, refused: true };
+    });
+    const { engine } = build({ 'wss://a/': { events: [] }, 'wss://gated/': { events: [] } }, {}, { query });
+
+    await engine.loadMore();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(asks).toBe(1);
+  });
+});
+
+describe('the next page starts below this one', () => {
+  it('steps down to the oldest note on screen when every answering relay ran dry but one stayed silent', async () => {
+    const silent: FakeRelay = { events: [], eose: false };
+    const { engine, query } = build({
+      'wss://dry/': { events: [note(500), note(400)] },
+      // Missed the deadline: no EOSE, nothing to show.
+      'wss://silent/': silent,
+    });
+
+    await engine.loadMore();
+    expect(rendered(engine)).toEqual([500, 400]);
+    // The end is unproven while a relay never answered.
+    expect(engine.getState().exhausted).toBe(false);
+
+    // It comes back with newer notes than anything on screen.
+    silent.events = [note(900)];
+    silent.eose = true;
+    query.mockClear();
+    await engine.loadMore();
+
+    // The re-ask starts at the oldest note on screen — a real timestamp.
+    // -Infinity would go out as `until: null`, which relays ignore.
+    const until = query.mock.calls.find(([url]) => url === 'wss://dry/')?.[1][0].until;
+    expect(until).toBe(400);
+    expect(JSON.stringify({ until })).not.toContain('null');
+    // Nothing below it: the newer note is not slipped under older pages.
+    expect(rendered(engine)).toEqual([500, 400]);
+    expect(engine.getState().exhausted).toBe(true);
+  });
+
+  it('gives a REQ that waited for a slot its whole window, bounded at twice the wait', async () => {
+    vi.useFakeTimers();
+    try {
+      // One REQ slot: the second relay cannot be sent until the first has answered.
+      const oneSlot = createSlotLimiter({ interactive: 1, prefetch: 0, background: 0 }, 1);
+      const query = vi.fn(async (url: string, filters: NostrFilter[]): Promise<RelayResult> => {
+        const slow = url === 'wss://a-slow/';
+        if (slow) await new Promise<void>((resolve) => setTimeout(resolve, 1_500));
+        const { until, limit = 100 } = filters[0];
+        const events = [note(slow ? 1_000 : 990)]
+          .filter((e) => until === undefined || e.created_at <= until)
+          .slice(0, limit);
+        return { url, events, eose: true };
+      });
+      const { engine } = build(
+        { 'wss://a-slow/': { events: [] }, 'wss://late/': { events: [] } },
+        {},
+        { query, pageWaitMs: 1_000, limiter: oneSlot },
+      );
+
+      const run = engine.loadMore();
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The nominal deadline passed with nothing answered: the window is still open.
+      expect(engine.getState().pages).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await run;
+
+      // The second REQ was sent at 1.5s, once the slot freed, and answered inside its own window.
+      expect(rendered(engine)).toEqual([1_000, 990]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

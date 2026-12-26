@@ -1,4 +1,5 @@
 import { createContext } from "react";
+import type { NetworkMode } from "@/data/routing";
 
 export type Theme = "dark" | "light" | "system";
 
@@ -6,9 +7,13 @@ export type Theme = "dark" | "light" | "system";
 export interface AppConfig {
   /** Current theme */
   theme: Theme;
-  /** Discovery relays: where the user's own lists are looked up (never for
-   * feed content). User-editable; defaults to DEFAULT_DISCOVERY_RELAYS. */
+  /** Discovery relays: the configured relay list. In outbox mode it is
+   * where the user's own lists are looked up (never feed content); in
+   * hybrid and set-relays mode it is the read set for everything else.
+   * User-editable; defaults to DEFAULT_DISCOVERY_RELAYS. */
   discoveryRelays: string[];
+  /** How this app reaches the network — see `NetworkMode`. */
+  networkMode: NetworkMode;
   /** Desktop only: route egress through Tor (default) or connect directly
    * (faster; for users whose anonymity comes from a VPN). Ignored on web. */
   torEnabled: boolean;

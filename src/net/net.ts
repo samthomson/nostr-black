@@ -89,6 +89,8 @@ export const isTor = async (): Promise<boolean> => {
 export interface RelayQueryOpts {
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Background work: the pool may cut this REQ off to free a connection. */
+  preemptible?: boolean;
 }
 
 const QUERY_TIMEOUT_MS = 10_000;
@@ -106,7 +108,7 @@ const runQuery = async (
   filters: NostrFilter[],
   opts: RelayQueryOpts,
   entry: EgressEntry,
-): Promise<{ events: NostrEvent[]; route: TransportRoute | undefined; eose: boolean }> => {
+): Promise<{ events: NostrEvent[]; route: TransportRoute | undefined; eose: boolean; refused: boolean }> => {
   const subId = `q${++subSeq}`;
   const events: NostrEvent[] = [];
   const seen = new Set<string>();
@@ -115,6 +117,8 @@ const runQuery = async (
   // waiting. The feed's completeness watermark cannot be computed without
   // telling those two apart.
   let eose = false;
+  // The relay closed the subscription itself: asking again buys nothing.
+  let refused = false;
 
   let settle: () => void = () => {};
   const done = new Promise<void>((resolve) => {
@@ -150,6 +154,7 @@ const runQuery = async (
         const reason = typeof b === 'string' ? b : '';
         if (reason) entry.reason = reason.slice(0, 120);
         if (reason.includes('auth')) entry.status = 'auth';
+        refused = true;
         settle();
         return;
       }
@@ -175,7 +180,7 @@ const runQuery = async (
     },
   };
 
-  const lease = await leaseRelay(url, subId, handlers);
+  const lease = await leaseRelay(url, subId, handlers, { preemptible: opts.preemptible });
   sendReq = () => lease.send(JSON.stringify(['REQ', subId, ...filters]));
 
   const timer = setTimeout(settle, opts.timeoutMs ?? QUERY_TIMEOUT_MS);
@@ -192,7 +197,7 @@ const runQuery = async (
     lease.release();
   }
 
-  return { events, route: lease.route, eose };
+  return { events, route: lease.route, eose, refused };
 };
 
 /** One relay's answer, with enough detail to judge how complete it is. */
@@ -201,6 +206,12 @@ export interface RelayResult {
   events: NostrEvent[];
   /** The relay sent EOSE. False means we stopped waiting — a coverage gap. */
   eose: boolean;
+  /**
+   * The relay refused — CLOSED the REQ, demanded auth, or could not be
+   * reached. Distinct from "did not finish": asking again buys nothing.
+   * Absent when it answered or merely ran out of time.
+   */
+  refused?: boolean;
 }
 
 export const queryRelayResult = async (
@@ -214,15 +225,18 @@ export const queryRelayResult = async (
   let events: NostrEvent[] = [];
   let route: TransportRoute | undefined;
   let eose = false;
+  let refused: boolean;
   try {
     const result = await runQuery(url, filters, opts, entry);
     events = result.events;
     route = result.route;
     eose = result.eose;
+    refused = result.refused || entry.status === 'auth';
   } catch (e) {
     console.error(`[net] query failed for ${url}:`, e);
     entry.status = 'error';
     entry.reason = String(e).slice(0, 120);
+    refused = true;
   }
 
   // Rust reports the route actually used — source of truth for provenance.
@@ -232,7 +246,7 @@ export const queryRelayResult = async (
   }
   for (const e of events) setEventRoute(e, route ?? 'direct');
   logQueryDone(entry, events.length, Date.now() - startedAt);
-  return { url, events, eose };
+  return { url, events, eose, refused };
 };
 
 export const queryRelay = async (

@@ -51,7 +51,7 @@ export const completeDownTo = (
 };
 
 /** Newest first; ties broken on id so the order is total and stable. */
-const byRecency = (a: NostrEvent, b: NostrEvent): number =>
+export const byRecency = (a: NostrEvent, b: NostrEvent): number =>
   b.created_at - a.created_at || (a.id < b.id ? -1 : 1);
 
 export const sealPage = (

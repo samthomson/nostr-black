@@ -1,9 +1,10 @@
 /**
  * Discovery relays — hardcoded defaults for `config.discoveryRelays` (the
- * app's own relays). User relays are NEVER hardcoded: they are fetched from
- * the user's NIP-65 kind 10002 after login (NostrSync). Discovery relays are
- * queried ONLY to find the logged-in user's own kind 10002 / kind 3 — never
- * for feed content. Editable in settings.
+ * configured relay list). User relays are NEVER hardcoded: they are fetched
+ * from the user's NIP-65 kind 10002 after login. In outbox mode the list is
+ * queried ONLY to find the user's own kind 10002 / kind 3 — never for feed
+ * content; in hybrid and set-relays mode it is the read set for everything
+ * that is not our own. Editable in settings.
  */
 export const DEFAULT_DISCOVERY_RELAYS = [
   'wss://relay.nostr.black/',

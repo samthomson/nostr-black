@@ -38,6 +38,7 @@ const relayListEvent = (pubkey: string, write: string[]): NostrEvent => ({
 const world = (over: Partial<RoutingContext> = {}) => {
   const lists = new Map<string, RelayList>();
   const ctx: RoutingContext = {
+    mode: 'outbox',
     pubkey: ME,
     myRelays: [{ url: 'wss://mine/', read: true, write: true }],
     discovery: ['wss://discovery/'],
@@ -254,6 +255,79 @@ describe('outbox routing', () => {
     const byUrl = new Map(askedFor(0).map((a) => [a.url, a.authors]));
     expect(byUrl.get('wss://shared/')).toEqual([ALICE, BOB].sort());
     expect(byUrl.get('wss://alice/')).toEqual([ALICE]);
+  });
+});
+
+describe('profiles served first (outbox)', () => {
+  const noteBy = (pubkey: string): NostrEvent => ({
+    id: pubkey.slice(0, 63) + '9', pubkey, created_at: 1000, kind: 1, tags: [], content: '', sig: 'c'.repeat(128),
+  });
+  /** ALICE declares four write relays; one of them already served a note of hers. */
+  const served = () => {
+    const world = build();
+    world.lists.set(ALICE, { read: [], write: ['wss://a1/', 'wss://a2/', 'wss://served/'] });
+    world.store.ingest([noteBy(ALICE)], 'wss://served/');
+    return world;
+  };
+
+  it('asks an author’s profile where their notes were already found, not their whole write list', async () => {
+    const { scheduler } = served();
+    queryRelay.mockImplementation(async (url, filters) =>
+      url === 'wss://served/' && filters[0].kinds?.includes(0) ? [profileEvent(ALICE, 'alice')] : []);
+
+    scheduler.want({ type: 'profile', pubkey: ALICE }, 'interactive');
+    await scheduler.flush();
+    await scheduler.flush();
+
+    expect(askedFor(0)).toEqual([{ url: 'wss://served/', kinds: [0], authors: [ALICE] }]);
+  });
+
+  it('widens to the whole write list when those relays carry the notes but not the profile', async () => {
+    const { scheduler } = served();
+
+    scheduler.want({ type: 'profile', pubkey: ALICE }, 'interactive');
+    await scheduler.flush();
+    expect(askedFor(0).map((a) => a.url)).toEqual(['wss://served/']);
+
+    // Every relay answered and the profile is still missing: one ask at the rest of the list.
+    await scheduler.flush();
+    expect(askedFor(0).map((a) => a.url).sort()).toEqual(['wss://a1/', 'wss://a2/', 'wss://served/', 'wss://served/']);
+  });
+
+  it('does not widen while the relay that served them is still silent — only once it answers empty', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler } = served();
+      let answers = false;
+      queryRelay.mockImplementation(() => (answers ? Promise.resolve([]) : new Promise(() => {})));
+
+      scheduler.want({ type: 'profile', pubkey: ALICE }, 'interactive');
+      const run = scheduler.flush();
+      await vi.advanceTimersByTimeAsync(16_000);
+      await run;
+      // The relay hung past the lane deadline: that is a retry, not a miss.
+      expect(askedFor(0)).toHaveLength(1);
+      expect(askedFor(0).every((a) => a.url === 'wss://served/')).toBe(true);
+
+      // The retry (2s later) is answered, and it is empty: now the rest of the write list is asked.
+      answers = true;
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(askedFor(0).map((a) => a.url)).toContain('wss://a1/');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('is an outbox rule only — hybrid asks the configured list whatever was served where', async () => {
+    const hybrid = build({ mode: 'hybrid' });
+    hybrid.lists.set(ALICE, { read: [], write: ['wss://a1/'] });
+    hybrid.store.ingest([noteBy(ALICE)], 'wss://served/');
+
+    hybrid.scheduler.want({ type: 'profile', pubkey: ALICE }, 'interactive');
+    await hybrid.scheduler.flush();
+    await hybrid.scheduler.flush();
+
+    expect(askedFor(0).map((a) => a.url)).toEqual(['wss://discovery/']);
   });
 });
 
@@ -860,5 +934,120 @@ describe('engagement spinner end-to-end', () => {
 
     const key = wantEntity({ type: 'engagement', target: a })!;
     expect(store.get(key).settledAt).toBeDefined();
+  });
+});
+
+describe('network mode: hybrid', () => {
+  it('asks the configured list for a stranger’s profile and never queues their relay list', async () => {
+    const { scheduler } = build({ mode: 'hybrid' });
+
+    scheduler.want({ type: 'profile', pubkey: ALICE }, 'interactive');
+    await scheduler.flush();
+    expect(askedFor(0)).toEqual([{ url: 'wss://discovery/', kinds: [0], authors: [ALICE] }]);
+
+    // Nothing was queued behind it: a second flush sends nothing.
+    queryRelay.mockClear();
+    await scheduler.flush();
+    expect(asked()).toEqual([]);
+  });
+
+  it('keeps our own profile on our write relays as well as the list', async () => {
+    const { scheduler } = build({ mode: 'hybrid' });
+
+    scheduler.want({ type: 'profile', pubkey: ME }, 'interactive');
+    await scheduler.flush();
+
+    expect(askedFor(0).map((a) => a.url).sort()).toEqual(['wss://discovery/', 'wss://mine/']);
+  });
+
+  it('resolves an event by id on the list without queuing the author’s relay list', async () => {
+    const { scheduler } = build({ mode: 'hybrid' });
+
+    scheduler.want({ type: 'event', id: '1'.repeat(64), author: ALICE }, 'interactive');
+    await scheduler.flush();
+    expect(asked().map((a) => a.url)).toEqual(['wss://discovery/']);
+
+    queryRelay.mockClear();
+    await scheduler.flush();
+    expect(asked()).toEqual([]);
+  });
+});
+
+describe('network mode: relays', () => {
+  it('runs a private want on the configured list at once — nothing waits for a NIP-65 list that never routes', async () => {
+    const { scheduler, store } = build({ mode: 'relays', myRelays: [] });
+    const entity = wantEntity({ type: 'privateNotes', aliases: ['ff'.repeat(32)], peers: [] })!;
+
+    scheduler.want({ type: 'privateNotes', aliases: ['ff'.repeat(32)], peers: [] }, 'interactive');
+    await scheduler.flush();
+
+    expect(queryRelay.mock.calls.map(([url]) => url)).toEqual(['wss://discovery/']);
+    expect(store.get(entity).settledAt).toBeDefined();
+  });
+});
+
+describe('concurrent batches', () => {
+  const hangCounts = () => {
+    queryRelay.mockImplementation((_url, filters) =>
+      filters[0].kinds?.includes(7) ? new Promise(() => {}) : Promise.resolve([]));
+  };
+
+  it('dispatches a want declared during a hung batch without waiting for it', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, store } = build();
+      const a = '1'.repeat(64);
+      store.ingest([
+        { id: a, pubkey: ALICE, created_at: 1, kind: 1, tags: [], content: '', sig: 'c'.repeat(128) },
+      ], 'wss://one/');
+      // The counts relay hangs past the lane deadline; everything else answers.
+      hangCounts();
+
+      scheduler.want({ type: 'engagement', target: a }, 'background');
+      const first = scheduler.flush();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(askedFor(0)).toEqual([]);
+
+      scheduler.want({ type: 'profile', pubkey: ALICE }, 'interactive');
+      void scheduler.flush();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Sent while the first batch is still hung — not queued behind it.
+      // (ALICE's note came from one relay, so that is where her profile is asked.)
+      expect(askedFor(0).map((x) => x.url)).toEqual(['wss://one/']);
+
+      await vi.advanceTimersByTimeAsync(16_000);
+      await first;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('settles each runner’s wants as it finishes — a hung sibling on the same lane holds nobody', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, store } = build();
+      const a = '1'.repeat(64);
+      store.ingest([
+        { id: a, pubkey: ALICE, created_at: 1, kind: 1, tags: [], content: '', sig: 'c'.repeat(128) },
+      ], 'wss://one/');
+      hangCounts();
+
+      scheduler.want({ type: 'engagement', target: a }, 'interactive');
+      scheduler.want({ type: 'profile', pubkey: ALICE }, 'interactive');
+      const run = scheduler.flush();
+      await vi.advanceTimersByTimeAsync(100);
+
+      const profile = wantEntity({ type: 'profile', pubkey: ALICE })!;
+      const counts = wantEntity({ type: 'engagement', target: a })!;
+      expect(store.get(profile).settledAt).toBeDefined();
+      expect(store.get(counts).settledAt).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(16_000);
+      await run;
+      expect(store.get(counts).settledAt).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

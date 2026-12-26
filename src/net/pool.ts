@@ -43,6 +43,15 @@ export interface RelayLease {
   release(): void;
 }
 
+export interface LeaseOpts {
+  /**
+   * This REQ may be cut off to free a connection slot. Its caller treats
+   * the answer as incomplete and asks again — background work that must
+   * never keep an avatar or a count waiting.
+   */
+  preemptible?: boolean;
+}
+
 /**
  * Circuit budget. Circuit setup is the scarce resource over Tor, so this
  * caps *connections*, not in-flight requests — many REQs share one socket.
@@ -71,6 +80,7 @@ const BACKOFF_MAX_MS = 60_000;
 
 interface Sub {
   handlers: LeaseHandlers;
+  preemptible: boolean;
 }
 
 interface Conn {
@@ -78,6 +88,8 @@ interface Conn {
   io: RelayIo;
   route: TransportRoute | undefined;
   subs: Map<string, Sub>;
+  /** How many of `subs` may be cut off — the connection gives way once that is all of them. */
+  yielding: number;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
   lastUsed: number;
   dead: boolean;
@@ -181,21 +193,33 @@ const pump = async (conn: Conn): Promise<void> => {
   }
 };
 
-/** Free a slot by evicting the least recently used connection with no subscriptions. */
-const evictIdle = (): boolean => {
-  let victim: Conn | undefined;
+/**
+ * Free a slot: the least recently used connection with no subscriptions,
+ * else the least recently used whose every subscription is preemptible —
+ * those callers expect to be cut off and ask again. Least recently used
+ * first either way, so a warm relay the reader is about to need stays.
+ */
+const evictable = (): Conn | undefined => {
+  let idle: Conn | undefined;
+  let yielding: Conn | undefined;
   for (const conn of conns.values()) {
-    if (conn.subs.size > 0) continue;
-    if (!victim || conn.lastUsed < victim.lastUsed) victim = conn;
+    if (conn.subs.size === 0) {
+      if (!idle || conn.lastUsed < idle.lastUsed) idle = conn;
+    } else if (conn.yielding === conn.subs.size) {
+      if (!yielding || conn.lastUsed < yielding.lastUsed) yielding = conn;
+    }
   }
-  if (!victim) return false;
-  closeConn(victim, 'evicted');
-  return true;
+  return idle ?? yielding;
 };
 
 const awaitSlot = async (): Promise<void> => {
-  while (conns.size >= maxConnections) {
-    if (evictIdle()) return;
+  for (;;) {
+    if (conns.size < maxConnections) return;
+    const victim = evictable();
+    if (victim) {
+      closeConn(victim, victim.subs.size === 0 ? 'evicted' : 'preempted');
+      return;
+    }
     await new Promise<void>((resolve) => slotWaiters.push(resolve));
   }
 };
@@ -215,6 +239,7 @@ const openConn = async (url: string): Promise<Conn> => {
     io,
     route,
     subs: new Map(),
+    yielding: 0,
     idleTimer: undefined,
     lastUsed: Date.now(),
     dead: false,
@@ -263,13 +288,16 @@ export const leaseRelay = async (
   url: string,
   subId: string,
   handlers: LeaseHandlers,
+  opts: LeaseOpts = {},
 ): Promise<RelayLease> => {
   const conn = await getConn(url);
   if (conn.idleTimer) {
     clearTimeout(conn.idleTimer);
     conn.idleTimer = undefined;
   }
-  conn.subs.set(subId, { handlers });
+  const preemptible = opts.preemptible === true;
+  conn.subs.set(subId, { handlers, preemptible });
+  if (preemptible) conn.yielding += 1;
   conn.lastUsed = Date.now();
 
   let released = false;
@@ -282,7 +310,7 @@ export const leaseRelay = async (
     release: () => {
       if (released) return;
       released = true;
-      conn.subs.delete(subId);
+      if (conn.subs.delete(subId) && preemptible) conn.yielding -= 1;
       conn.lastUsed = Date.now();
       if (!conn.dead && conn.subs.size === 0) scheduleIdleClose(conn);
     },

@@ -20,9 +20,10 @@ import {
  *
  * Ingest never touches disk. Dirty keys sit in a set until a short timer
  * or a count threshold fires, then one transaction writes them all. Cold
- * start hydrates every replaceable (and addressable) record plus the most
- * recently written feed notes plus a separate window of replies/reactions,
- * then the feed can render from memory while the network reconciles behind it.
+ * start hydrates every replaceable (and addressable) record plus the
+ * feed's newest notes and a separate insertion-ordered window of
+ * replies/reactions, then the feed can render from memory while the
+ * network reconciles behind it.
  *
  * See `docs/data-layer.md` § Persistence.
  */
@@ -120,32 +121,41 @@ export const createPersister = (target: EventStore, opts: PersisterOpts = {}): P
     return records;
   };
 
-  const loadEventsWindow = async (): Promise<PersistedRecord[]> => {
+  /**
+   * Every regular event on disk, newest insertion first. Rows are read
+   * bare and decoded afterwards, outside the transaction: a real codec
+   * resolves in a macrotask per row, and a transaction parked on a decode
+   * commits under its cursor.
+   */
+  const readEventRows = async (): Promise<Row[]> => {
     const db = await database();
     const tx = db.transaction(EVENTS);
-    const index = tx.store.index('seq');
-    const feed: PersistedRecord[] = [];
-    const rest: PersistedRecord[] = [];
-    let cursor = await index.openCursor(null, 'prev');
+    const rows: Row[] = [];
+    let cursor = await tx.store.index('seq').openCursor(null, 'prev');
     while (cursor) {
-      if (feed.length >= eventWindow && rest.length >= engagementWindow) break;
-      // Pipelined continue() keeps the transaction alive only across a
-      // microtask codec await (identity today). A real WebCrypto codec
-      // resolves in a macrotask: the pending continue() succeeds while the
-      // loop is still parked on decode, no successor request is issued, the
-      // transaction commits, and the next continue() throws. When the codec
-      // goes real, windowing must move out of the transaction (the kind
-      // lives inside the encrypted body, so kind-blind collection plus
-      // post-transaction decode, or per-class stores).
-      const advance = cursor.continue();
-      const record = await decodeRow(cursor.value);
-      if (FEED_KIND.has(record.event.kind)) {
-        if (feed.length < eventWindow) feed.push(record);
-      } else if (rest.length < engagementWindow) {
-        rest.push(record);
-      }
-      cursor = await advance;
+      rows.push(cursor.value);
+      cursor = await cursor.continue();
     }
+    await tx.done;
+    return rows;
+  };
+
+  /**
+   * The feed window is the feed's top — its newest notes by `created_at`
+   * — not whatever a deep scroll wrote last, which is what `seq` orders.
+   * `created_at` is read from the decoded body in memory; nothing about
+   * authors or timestamps becomes an index. Engagement keeps insertion
+   * order: it is only ever read for notes already on screen.
+   */
+  const loadEventsWindow = async (): Promise<PersistedRecord[]> => {
+    const records = await Promise.all((await readEventRows()).map(decodeRow));
+    const feed = records
+      .filter((record) => FEED_KIND.has(record.event.kind))
+      .sort((a, b) => b.event.created_at - a.event.created_at)
+      .slice(0, eventWindow);
+    const rest = records
+      .filter((record) => !FEED_KIND.has(record.event.kind))
+      .slice(0, engagementWindow);
     return [...feed, ...rest];
   };
 

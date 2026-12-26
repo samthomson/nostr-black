@@ -7,6 +7,27 @@ import { usePublishRelayList, useMaxConnections } from '@/hooks/useTransport';
 import { normalizeRelayUrl } from '@/lib/appRelays';
 import { Button } from '@/components/ui/button';
 import { Section } from './Section';
+import { ModeOption } from './ModeOption';
+import type { NetworkMode } from '@/data/routing';
+
+/** The network modes, as the settings row explains them. */
+const MODES: readonly { value: NetworkMode; label: string; hint: string }[] = [
+  {
+    value: 'outbox',
+    label: 'full outbox',
+    hint: 'reads each author from their own relays — slowest, and spreads what you read across many relays',
+  },
+  {
+    value: 'hybrid',
+    label: 'hybrid',
+    hint: 'your events on your relays; everything else from the relays below, which then see who you follow',
+  },
+  {
+    value: 'relays',
+    label: 'set relays',
+    hint: 'everything through the relays below, which then see who you follow and hold your events',
+  },
+];
 
 /** One row of a relay list: url, optional read/write toggles, remove. */
 const RelayRow = ({
@@ -122,6 +143,21 @@ export const NetworkSection = () => {
 
   return (
     <div className="space-y-8">
+      <Section title="network mode" hint="how this app reaches nostr">
+        <div className="space-y-2">
+          {MODES.map((mode) => (
+            <ModeOption
+              key={mode.value}
+              name="network-mode"
+              label={mode.label}
+              hint={mode.hint}
+              checked={config.networkMode === mode.value}
+              onPick={() => updateConfig((current) => ({ ...current, networkMode: mode.value }))}
+            />
+          ))}
+        </div>
+      </Section>
+
       <Section
         title="relays"
         hint={
@@ -196,7 +232,7 @@ export const NetworkSection = () => {
         )}
 
         <h3 className="pt-4 text-xs font-medium text-muted-foreground">
-          discovery relays — where this app looks up your lists (never feed content)
+          discovery relays — where this app looks up your lists, and reads everything else in hybrid and set-relays modes
         </h3>
         {discovery.length === 0 ? (
           <p className="text-muted-foreground text-sm">(empty)</p>

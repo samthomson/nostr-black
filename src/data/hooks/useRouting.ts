@@ -9,6 +9,7 @@ import {
   type AuthorRelays,
   type Intent,
   type RelayPlan,
+  type SelfRelays,
 } from '@/data/routing';
 import { authorRelays as storeAuthorRelays } from '@/data/context';
 
@@ -27,13 +28,15 @@ export const useRouting = () => {
   const { state } = useUserState();
   const myRelays = state.relayMetadata.relays;
   const discovery = config.discoveryRelays;
+  const mode = config.networkMode;
 
   return useMemo(() => {
-    const self = { myRelays, discovery };
+    const self: SelfRelays = { myRelays, discovery, mode };
     const plan = (intent: Intent, authorRelays: AuthorRelays = storeAuthorRelays):
       RelayPlan => relayPlan(intent, { ...self, authorRelays });
 
     return {
+      mode,
       myRead: myReadRelays(self),
       myWrite: myWriteRelays(self),
       plan,
@@ -41,5 +44,5 @@ export const useRouting = () => {
       relays: (intent: Intent, authorRelays?: AuthorRelays) =>
         flattenPlan(plan(intent, authorRelays)),
     };
-  }, [myRelays, discovery]);
+  }, [myRelays, discovery, mode]);
 };

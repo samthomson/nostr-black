@@ -1,6 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
-import type { RelayEntry } from '@/data/routing';
-import { getSelf, setSelf } from '@/data/context';
+import { getSelf, setSelf, type Self } from '@/data/context';
 import { scheduler } from '@/data/scheduler';
 import { store } from '@/data/store';
 import { persister } from '@/data/persist/persist';
@@ -31,6 +30,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   const pubkey = user?.pubkey;
   const myRelays = state.relayMetadata.relays;
   const discovery = config.discoveryRelays;
+  const mode = config.networkMode;
 
   useBootstrap();
 
@@ -60,18 +60,19 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
     };
   }, []);
 
-  const routing = useRef<{ pubkey?: string; myRelays: readonly RelayEntry[]; discovery: readonly string[] } | undefined>(undefined);
+  const routing = useRef<Self | undefined>(undefined);
   useEffect(() => {
     const prior = routing.current;
-    setSelf({ pubkey, myRelays, discovery });
-    routing.current = { pubkey, myRelays, discovery };
-    // Our relay list moved after mount (synced, account switched): run
-    // wants held waiting for it. Not on mount — the first flush belongs
-    // to the children that declared their own wants.
-    if (prior && (prior.pubkey !== pubkey || prior.myRelays !== myRelays || prior.discovery !== discovery)) {
+    const next: Self = { pubkey, myRelays, discovery, mode };
+    setSelf(next);
+    routing.current = next;
+    // Our relay list moved after mount (synced, account switched), or the
+    // network mode did: run wants held waiting for it. Not on mount — the
+    // first flush belongs to the children that declared their own wants.
+    if (prior && (prior.pubkey !== pubkey || prior.myRelays !== myRelays || prior.discovery !== discovery || prior.mode !== mode)) {
       scheduler.reroute();
     }
-  }, [pubkey, myRelays, discovery]);
+  }, [pubkey, myRelays, discovery, mode]);
 
   // Routing facts this account already learned go back into the store at
   // boot: the first page after a reload routes immediately instead of

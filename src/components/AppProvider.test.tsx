@@ -19,6 +19,7 @@ describe('AppProvider reactionChoices migration', () => {
       <AppProvider storageKey="nostr:app-config/2" defaultConfig={{
         theme: 'dark',
         discoveryRelays: [],
+        networkMode: 'outbox',
         torEnabled: true,
         mediaEnabled: true,
         imageCompression: true,
@@ -48,6 +49,7 @@ describe('AppProvider reactionChoices migration', () => {
       <AppProvider storageKey="nostr:app-config/2" defaultConfig={{
         theme: 'dark',
         discoveryRelays: [],
+        networkMode: 'outbox',
         torEnabled: true,
         mediaEnabled: true,
         imageCompression: true,

@@ -9,7 +9,16 @@ import {
   type EventStore,
 } from './store';
 import { routingContext } from './context';
-import { myReadRelays, relayPlan, tierRelays, type RoutingContext } from './routing';
+import {
+  MAX_FILTER_AUTHORS,
+  myReadRelays,
+  relayPlan,
+  relayListGroups,
+  replaceableGroups,
+  usesOutbox,
+  type RelayGroups,
+  type RoutingContext,
+} from './routing';
 import { createSlotLimiter, LANES, rank, type Lane, type SlotLimiter } from './slots';
 import { ENGAGEMENT_KINDS, REACTION_CAP } from './engagement';
 import { THREAD_KINDS, THREAD_LIMIT } from './thread';
@@ -27,11 +36,13 @@ import { KIND_CONNECTION, KIND_PRIVATE_NOTE, KIND_PRIVATE_REPLY } from '@/lib/fe
  */
 
 export type Want =
-  | { type: 'profile'; pubkey: string }
+  /** `widen` (outbox mode): ask the author's whole write list, not only the
+   * relays that already served their notes — the follow-up to a miss there. */
+  | { type: 'profile'; pubkey: string; widen?: true }
   | { type: 'relayList'; pubkey: string }
   | { type: 'blossomServers'; pubkey: string } // the user's kind 10063 blossom server list (BUD-03)
-  | { type: 'followList'; pubkey: string }
-  | { type: 'muteList'; pubkey: string } // the user's kind 10000 mute list (NIP-51, content may be self-encrypted)
+  | { type: 'followList'; pubkey: string; widen?: true }
+  | { type: 'muteList'; pubkey: string; widen?: true } // the user's kind 10000 mute list (NIP-51, content may be self-encrypted)
   | { type: 'event'; id: string; author?: string; hints?: readonly string[] }
   | { type: 'addressable'; kind: number; pubkey: string; d: string }
   | { type: 'engagement'; target: string }
@@ -47,6 +58,18 @@ export type Want =
 export type { Lane };
 
 export type ReplaceableWantType = 'profile' | 'relayList' | 'blossomServers' | 'followList' | 'muteList';
+
+/** The wants that resolve to one replaceable event. */
+type ReplaceableWant = Extract<Want, { type: ReplaceableWantType }>;
+
+/** Others' kind 0 / 3 / 10000 — the lookups an outbox asks served-first. */
+type ServedFirstWant = Extract<Want, { type: 'profile' | 'followList' | 'muteList' }>;
+
+/** The same lookup, widened to the author's whole write list. */
+const widenTo = (type: ServedFirstWant['type'], pubkey: string): Want =>
+  type === 'profile' ? { type, pubkey, widen: true }
+    : type === 'followList' ? { type, pubkey, widen: true }
+      : { type, pubkey, widen: true };
 
 const REPLACEABLE_KIND: Record<ReplaceableWantType, number> = {
   profile: 0,
@@ -83,8 +106,6 @@ const STALE_MS: Record<Want['type'], number> = {
 /** Pending wants accumulate this long, so a scrolling feed sends one batch. */
 const DEBOUNCE_MS = 80;
 
-/** Relays reject enormous filters; split the author list past this. */
-const MAX_AUTHORS = 200;
 export const AUTHOR_NOTES_LIMIT = 50;
 /** Replaceable activity kinds: profile (0), contacts (3), relays (10002). */
 export const ACTIVITY_KINDS = [0, 3, 10002];
@@ -124,8 +145,10 @@ export const wantKey = (want: Want): string => {
     case 'relayList':
     case 'blossomServers':
     case 'followList':
-    case 'muteList':
-      return `${want.type}:${want.pubkey}`;
+    case 'muteList': {
+      const wide = (want.type === 'profile' || want.type === 'followList' || want.type === 'muteList') && want.widen;
+      return `${want.type}:${want.pubkey}${wide ? ':wide' : ''}`;
+    }
     case 'event':
       return `event:${want.id}`;
     case 'addressable':
@@ -225,12 +248,12 @@ const chunk = <T,>(items: readonly T[], size: number): T[][] => {
   return out;
 };
 
-/** relay url → the pubkeys that relay is being asked about. */
+/** relay url → the pubkeys (or ids) that relay is being asked about. */
 type Groups = Map<string, Set<string>>;
 
-const addGroup = (groups: Groups, url: string, pubkeys: Iterable<string>): void => {
+const addGroup = (groups: Groups, url: string, subjects: Iterable<string>): void => {
   const set = groups.get(url) ?? new Set<string>();
-  for (const pubkey of pubkeys) set.add(pubkey);
+  for (const subject of subjects) set.add(subject);
   groups.set(url, set);
 };
 
@@ -247,6 +270,8 @@ export const createScheduler = (
    * settled that we publish none — the read state of our own kind 10002
    * entity, nothing else. */
   const isMyOwnRelayListKnown = (ctx: RoutingContext): boolean =>
+    // The list never routes in set-relays mode, so nothing waits on it.
+    ctx.mode === 'relays' ||
     ctx.myRelays.length > 0 ||
     (ctx.pubkey !== undefined &&
       (target.get(replaceableKey(REPLACEABLE_KIND.relayList, ctx.pubkey)).settledAt !== undefined
@@ -254,7 +279,10 @@ export const createScheduler = (
 
 
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let running: Promise<void> | undefined;
+  /** Batches in flight. Several run at once; a caller awaiting `flush()`
+   * waits for all of them, so it sees its own wants settled even when a
+   * concurrent batch (reroute, a retry timer) is the one running them. */
+  const active = new Set<Promise<void>>();
   /** Misses whose routing was never correct (the author's kind 10002 was
    * unknown, so nothing went to their outbox), by want key. The entry
    * makes the next enqueue bypass the freshness dedupe once the list has
@@ -352,9 +380,9 @@ export const createScheduler = (
    * blocks the settle. */
   const runGroups = async (
     lane: Lane,
-    groups: Groups,
+    groups: RelayGroups,
     filterOf: (subjects: string[]) => NostrFilter,
-    size: number = MAX_AUTHORS,
+    size: number = MAX_FILTER_AUTHORS,
   ): Promise<GroupOutcome> => {
     const jobs: Promise<void>[] = [];
     const slicesOf = new Map<string, number>();
@@ -414,196 +442,211 @@ export const createScheduler = (
     if (due && timer === undefined) timer = setTimeout(() => void flush(), RETRY_DELAY_MS);
   };
 
-  /** The user's own identity events: their write relays plus discovery. */
-  const bootstrapRelays = (ctx: RoutingContext): string[] =>
-    tierRelays(relayPlan({ kind: 'bootstrap', pubkey: ctx.pubkey! }, ctx).tiers[0]);
+  /** Want keys routed served-first in the running batch — a miss there
+   * widens, it is not waiting on a relay list. */
+  const servedFirst = new Set<string>();
 
   /**
-   * Kind 0 lives on the author's own write relays (outbox). Authors whose
-   * relay list we do not have yet are asked for on ours, and a relay-list
-   * want is queued so the next lookup is outbox-correct.
+   * Outbox mode: where each author's notes have already been found, from
+   * the store's provenance — the relays to ask for the rest of their data
+   * before anywhere else. At most three per author, the ones that
+   * returned the most; one scan for the whole batch.
    */
-  const profileGroups = (ctx: RoutingContext, pubkeys: string[]): Groups => {
-    const groups: Groups = new Map();
-    const unknown: string[] = [];
-    const known: string[] = [];
-
-    for (const pubkey of pubkeys) {
-      if (pubkey === ctx.pubkey) continue;
-      if ((ctx.authorRelays.get(pubkey)?.write.length ?? 0) > 0) known.push(pubkey);
-      else unknown.push(pubkey);
+  const servedBy = (pubkeys: readonly string[]): ReadonlyMap<string, readonly string[]> | undefined => {
+    if (pubkeys.length === 0 || !usesOutbox(context())) return undefined;
+    const counts = new Map<string, Map<string, number>>();
+    for (const event of target.queryByAuthors(pubkeys, FEED_KINDS)) {
+      const mine = counts.get(event.pubkey) ?? new Map<string, number>();
+      for (const url of target.get(eventKey(event.id)).foundOn ?? []) {
+        mine.set(url, (mine.get(url) ?? 0) + 1);
+      }
+      counts.set(event.pubkey, mine);
     }
-
-    for (const tier of relayPlan({ kind: 'manyAuthors', authors: known }, ctx).tiers) {
-      for (const [url, authors] of tier.groups) addGroup(groups, url, authors);
+    const served = new Map<string, readonly string[]>();
+    for (const [pubkey, mine] of counts) {
+      served.set(pubkey, [...mine].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 3).map(([url]) => url));
     }
-
-    if (unknown.length > 0) {
-      for (const url of myReadRelays(ctx)) addGroup(groups, url, unknown);
-      for (const pubkey of unknown) enqueue({ type: 'relayList', pubkey }, 'background');
-    }
-    if (ctx.pubkey && pubkeys.includes(ctx.pubkey)) {
-      for (const url of bootstrapRelays(ctx)) addGroup(groups, url, [ctx.pubkey]);
-    }
-
-
-    return groups;
+    return served;
   };
 
-  /**
-   * A kind 10002 can only be looked for where others' events might be.
-   * The user's read set alone is not that: a personal relay nobody else
-   * publishes their list to would strand every followee. Others' lists
-   * are therefore asked on the read set ∪ discovery — the standard place
-   * strangers' metadata lives. The user's own list rides the bootstrap
-   * tier instead.
-   */
-  const relayListGroups = (ctx: RoutingContext, pubkeys: string[]): Groups => {
-    const groups: Groups = new Map();
-    const others = pubkeys.filter((pubkey) => pubkey !== ctx.pubkey);
-
-    if (others.length > 0) {
-      for (const url of [...myReadRelays(ctx), ...ctx.discovery]) addGroup(groups, url, others);
-    }
-
-    if (ctx.pubkey && pubkeys.includes(ctx.pubkey)) {
-      for (const url of bootstrapRelays(ctx)) addGroup(groups, url, [ctx.pubkey]);
-    }
-
-    return groups;
-  };
-
-  const runLane = async (lane: Lane, batch: Queued[]): Promise<void> => {
+  /** A finished run settles its own wants, and only its own. Settling
+   * comes after ingest, so a component never sees "asked and missing" in
+   * the same tick that the answer arrived. */
+  const settleWants = (wants: readonly Want[]): void => {
+    const now = Date.now();
     const ctx = context();
-    const byType = (type: ReplaceableWantType): string[] =>
-      batch.filter((q) => q.want.type === type).map((q) => {
-        if (q.want.type !== type) return '';
-        return q.want.pubkey;
-      }).filter(Boolean);
+    const settled: EntityKey[] = [];
+    let selfRelayListSettled = false;
+    for (const want of wants) {
+      const key = wantKey(want);
+      inflight.delete(key);
+      // A miss whose routing was never correct — the author's kind 10002
+      // was unknown, so nothing went to their outbox — is not a verdict.
+      // It joins awaitingRoute: the next enqueue re-asks at the outbox
+      // once the list lands (bounded, see enqueue). Only an outbox can
+      // misroute; the other modes asked the one read set there is.
+      const misrouted =
+        usesOutbox(ctx) &&
+        // Served first was the right route; a miss there widens, see the
+        // replaceable runner — it is not waiting on a relay list.
+        !servedFirst.has(key) &&
+        !target.get(wantEntity(want) ?? '')?.event &&
+        want.type !== 'relayList' &&
+        routeOf(want, ctx) === undefined &&
+        (want.type === 'event'
+          ? !!want.author
+          : want.type === 'profile' || want.type === 'authorNotes' || want.type === 'authorActivity');
+      servedFirst.delete(key);
+      if (misrouted) awaitingRoute.set(key, awaitingRoute.get(key) ?? 0);
+      if (want.type === 'event') askedHints.set(key, new Set(want.hints ?? []).size);
+      if (want.type === 'relayList' && want.pubkey === ctx.pubkey) selfRelayListSettled = true;
+      satisfiedAt.set(key, now);
+      const entity = wantEntity(want);
+      if (entity) settled.push(entity);
+    }
+    target.settle(settled, now);
+    // Our own relay list settling (found or definitively absent) is what
+    // held private wants were waiting for.
+    if (selfRelayListSettled) reroute();
+  };
 
-    const profiles = byType('profile');
-    const relayLists = byType('relayList');
-    const blossomServers = byType('blossomServers');
+  const runLane = async (lane: Lane, batch: readonly Queued[], ctx: RoutingContext): Promise<void> => {
+    /** The lane's wants of one type. */
+    const of = <W extends Want>(type: W['type']): W[] =>
+      batch.map((q) => q.want).filter((w): w is W => w.type === type);
+    const pubkeysOf = (type: ReplaceableWantType): string[] =>
+      of<ReplaceableWant>(type).map((want) => want.pubkey);
 
-    const follows = byType('followList');
-    const mutes = byType('muteList');
-    const events = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'event' }> => w.type === 'event');
-    const addressables = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'addressable' }> => w.type === 'addressable');
-    const engagement = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'engagement' }> => w.type === 'engagement');
-    const threads = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'thread' }> => w.type === 'thread');
-    const authorNotes = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'authorNotes' }> => w.type === 'authorNotes');
-    const authorActivity = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'authorActivity' }> => w.type === 'authorActivity');
-    const followers = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'followers' }> => w.type === 'followers');
-    const connections = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'connections' }> => w.type === 'connections');
-    const offers = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'connectionOffer' }> => w.type === 'connectionOffer');
-    const privateNotes = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'privateNotes' }> => w.type === 'privateNotes');
-    const privateReplies = batch
-      .map((q) => q.want)
-      .filter((w): w is Extract<Want, { type: 'privateReplies' }> => w.type === 'privateReplies');
+    // Every runner below is independent: each settles its own wants the
+    // moment it finishes, so a relay hanging on a background lookup never
+    // holds an interactive avatar's spinner.
+    const jobs: Promise<void>[] = [];
+    const run = (wants: readonly Want[], job: () => Promise<void>): void => {
+      if (wants.length === 0) return;
+      // A rejection here is our bug, not a relay's (queryRelay already
+      // resolves empty on relay errors): surface it, and settle anyway —
+      // swallowing it silently would ship it; wedging on it would freeze
+      // every later want behind a dead promise.
+      jobs.push(
+        job()
+          .catch((error: unknown) => console.error('[scheduler] run failed:', error))
+          .then(() => settleWants(wants)),
+      );
+    };
 
-    await Promise.all([
-      profiles.length > 0
-        ? runGroups(lane, profileGroups(ctx, profiles), (authors) => ({
-            kinds: [REPLACEABLE_KIND.profile],
-            authors,
-          })).then((outcome) => retryIncomplete(outcome, profiles.map((pubkey): Want => ({ type: 'profile', pubkey }))))
-        : undefined,
-      relayLists.length > 0
-        ? runGroups(lane, relayListGroups(ctx, relayLists), (authors) => ({
-            kinds: [REPLACEABLE_KIND.relayList],
-            authors,
-          })).then((outcome) => retryIncomplete(outcome, relayLists.map((pubkey): Want => ({ type: 'relayList', pubkey }))))
-        : undefined,
-      blossomServers.length > 0
-        ? runGroups(lane, relayListGroups(ctx, blossomServers), (authors) => ({
-            kinds: [REPLACEABLE_KIND.blossomServers],
-            authors,
-          })).then((outcome) => retryIncomplete(outcome, blossomServers.map((pubkey): Want => ({ type: 'blossomServers', pubkey }))))
-        : undefined,
-      follows.length > 0
-        ? runGroups(lane, profileGroups(ctx, follows), (authors) => ({
-            kinds: [REPLACEABLE_KIND.followList],
-            authors,
-          })).then((outcome) => retryIncomplete(outcome, follows.map((pubkey): Want => ({ type: 'followList', pubkey }))))
-        : undefined,
-      mutes.length > 0
-        ? runGroups(lane, profileGroups(ctx, mutes), (authors) => ({
-            kinds: [REPLACEABLE_KIND.muteList],
-            authors,
-          })).then((outcome) => retryIncomplete(outcome, mutes.map((pubkey): Want => ({ type: 'muteList', pubkey }))))
-        : undefined,
-      events.length > 0 ? runEventWants(lane, ctx, events) : undefined,
-      addressables.length > 0 ? runAddressableWants(lane, ctx, addressables) : undefined,
-      engagement.length > 0 ? runEngagementWants(lane, ctx, engagement) : undefined,
-      threads.length > 0 ? runThreadWants(lane, ctx, threads) : undefined,
-      authorNotes.length > 0 ? runAuthorNotesWants(lane, ctx, authorNotes) : undefined,
-      authorActivity.length > 0 ? runAuthorActivityWants(lane, ctx, authorActivity) : undefined,
-      followers.length > 0 ? runFollowerWants(lane, ctx, followers) : undefined,
-      connections.length > 0 ? runTagWants(
-        lane,
-        ctx,
-        connections,
-        [...new Set(connections.map((w) => w.derivedIdentityId))],
-        (ids) => ({ kinds: [KIND_CONNECTION], '#c': ids, limit: CONNECTION_CAP * ids.length }),
-        20,
-      ) : undefined,
-      offers.length > 0 ? runTagWants(
-        lane,
-        ctx,
-        offers,
-        [...new Set(offers.map((w) => w.d))],
-        (ids) => ({ kinds: [KIND_CONNECTION], '#d': ids }),
-        20,
-        [...new Set(offers.map((w) => w.offerer))],
-      ) : undefined,
-      privateNotes.length > 0 ? runTagWants(
-        lane,
-        ctx,
-        privateNotes,
-        [...new Set(privateNotes.flatMap((w) => w.aliases))],
-        (aliases) => ({ kinds: [KIND_PRIVATE_NOTE, KIND_PRIVATE_REPLY], '#f': aliases, limit: PRIVATE_NOTES_LIMIT }),
-        50,
-        [...new Set(privateNotes.flatMap((w) => w.peers))],
-      ) : undefined,
-      privateReplies.length > 0 ? runTagWants(
-        lane,
-        ctx,
-        privateReplies,
-        [...new Set(privateReplies.flatMap((w) => w.noteIds))],
-        (ids) => ({ kinds: [KIND_PRIVATE_REPLY], '#n': ids, limit: PRIVATE_REPLY_LIMIT }),
-        50,
-        [...new Set(privateReplies.flatMap((w) => w.peers))],
-      ) : undefined,
-    ]);
+    // Kind 0 / 3 / 10000 and kind 10002 / 10063: routed by the policy
+    // module, one batched filter per relay.
+    for (const type of ['profile', 'followList', 'muteList'] as const) {
+      const wants = of<ServedFirstWant>(type);
+      run(wants, async () => {
+        const fresh = wants.filter((want) => want.widen !== true).map((want) => want.pubkey);
+        const wide = wants.filter((want) => want.widen === true).map((want) => want.pubkey);
+        // Outbox mode: an author whose notes already came from certain
+        // relays is asked there, and only there to begin with.
+        const first = replaceableGroups(ctx, fresh, servedBy(fresh));
+        const rest = replaceableGroups(ctx, wide);
+        const groups: Groups = new Map();
+        for (const [url, subjects] of [...first.groups, ...rest.groups]) addGroup(groups, url, subjects);
+        // Outbox mode only: whoever could not be routed gets their kind
+        // 10002 queued, so the next ask lands on their outbox.
+        for (const pubkey of first.unroutable) enqueue({ type: 'relayList', pubkey }, 'background');
+        for (const pubkey of first.narrow) servedFirst.add(`${type}:${pubkey}`);
+        const outcome = await runGroups(lane, groups, (authors) => ({
+          kinds: [REPLACEABLE_KIND[type]],
+          authors,
+        }));
+        retryIncomplete(outcome, wants);
+        // Every relay answered and the author is still missing: those
+        // relays carry their notes but not this. The rest of their write
+        // list gets one ask, in the same lane — this is on someone's screen.
+        if (outcome.timedOut.length === 0) {
+          for (const pubkey of first.narrow) {
+            if (target.get(replaceableKey(REPLACEABLE_KIND[type], pubkey)).event) continue;
+            enqueue(widenTo(type, pubkey), lane);
+          }
+        }
+      });
+    }
+    for (const type of ['relayList', 'blossomServers'] as const) {
+      const wants = of<ReplaceableWant>(type);
+      run(wants, async () => {
+        const outcome = await runGroups(
+          lane,
+          relayListGroups(ctx, pubkeysOf(type)),
+          (authors) => ({ kinds: [REPLACEABLE_KIND[type]], authors }),
+        );
+        retryIncomplete(outcome, wants);
+      });
+    }
+
+    const events = of<Extract<Want, { type: 'event' }>>('event');
+    run(events, () => runEventWants(lane, ctx, events));
+    const addressables = of<Extract<Want, { type: 'addressable' }>>('addressable');
+    run(addressables, () => runAddressableWants(lane, ctx, addressables));
+    const engagement = of<Extract<Want, { type: 'engagement' }>>('engagement');
+    run(engagement, () => runEngagementWants(lane, ctx, engagement));
+    const threads = of<Extract<Want, { type: 'thread' }>>('thread');
+    run(threads, () => runThreadWants(lane, ctx, threads));
+    const authorNotes = of<Extract<Want, { type: 'authorNotes' }>>('authorNotes');
+    run(authorNotes, () => runAuthorNotesWants(lane, ctx, authorNotes));
+    const authorActivity = of<Extract<Want, { type: 'authorActivity' }>>('authorActivity');
+    run(authorActivity, () => runAuthorActivityWants(lane, ctx, authorActivity));
+    const followers = of<Extract<Want, { type: 'followers' }>>('followers');
+    run(followers, () => runFollowerWants(lane, ctx, followers));
+
+    const connections = of<Extract<Want, { type: 'connections' }>>('connections');
+    run(connections, () => runTagWants(
+      lane,
+      ctx,
+      connections,
+      [...new Set(connections.map((w) => w.derivedIdentityId))],
+      (ids) => ({ kinds: [KIND_CONNECTION], '#c': ids, limit: CONNECTION_CAP * ids.length }),
+      20,
+    ));
+    const offers = of<Extract<Want, { type: 'connectionOffer' }>>('connectionOffer');
+    run(offers, () => runTagWants(
+      lane,
+      ctx,
+      offers,
+      [...new Set(offers.map((w) => w.d))],
+      (ids) => ({ kinds: [KIND_CONNECTION], '#d': ids }),
+      20,
+      [...new Set(offers.map((w) => w.offerer))],
+    ));
+    const privateNotes = of<Extract<Want, { type: 'privateNotes' }>>('privateNotes');
+    run(privateNotes, () => runTagWants(
+      lane,
+      ctx,
+      privateNotes,
+      [...new Set(privateNotes.flatMap((w) => w.aliases))],
+      (aliases) => ({ kinds: [KIND_PRIVATE_NOTE, KIND_PRIVATE_REPLY], '#f': aliases, limit: PRIVATE_NOTES_LIMIT }),
+      50,
+      [...new Set(privateNotes.flatMap((w) => w.peers))],
+    ));
+    const privateReplies = of<Extract<Want, { type: 'privateReplies' }>>('privateReplies');
+    run(privateReplies, () => runTagWants(
+      lane,
+      ctx,
+      privateReplies,
+      [...new Set(privateReplies.flatMap((w) => w.noteIds))],
+      (ids) => ({ kinds: [KIND_PRIVATE_REPLY], '#n': ids, limit: PRIVATE_REPLY_LIMIT }),
+      50,
+      [...new Set(privateReplies.flatMap((w) => w.peers))],
+    ));
+
+    await Promise.all(jobs);
   };
   const runEventWants = async (
     lane: Lane,
     ctx: RoutingContext,
     wants: Extract<Want, { type: 'event' }>[],
   ): Promise<void> => {
-    for (const want of wants) {
-      if (want.author && !ctx.authorRelays.get(want.author)) {
-        enqueue({ type: 'relayList', pubkey: want.author }, 'background');
+    // Only an outbox needs the author's kind 10002 to know where to ask.
+    if (usesOutbox(ctx)) {
+      for (const want of wants) {
+        if (want.author && !ctx.authorRelays.get(want.author)) {
+          enqueue({ type: 'relayList', pubkey: want.author }, 'background');
+        }
       }
     }
 
@@ -837,8 +880,8 @@ export const createScheduler = (
     retryIncomplete(await runGroups(lane, groups, filterOf, size), wants);
   };
 
-  /** Our relay list changed (synced, account switched): run whatever
-   * was held waiting for it. */
+  /** Our relay list changed (synced, account switched) or the network
+   * mode did: run whatever was held waiting for it. */
   const reroute = (): void => {
     void flush();
   };
@@ -848,13 +891,6 @@ export const createScheduler = (
       clearTimeout(timer);
       timer = undefined;
     }
-    // A flush already in progress owns the current batch; chain after it so
-    // callers awaiting flush() see their own wants resolved.
-    if (running) {
-      await running;
-      if (pending.size === 0) return;
-    }
-    if (pending.size === 0) return;
 
     // Wants that must wait for our own relay list are held in pending —
     // never run on the discovery fallback, never settled — until reroute().
@@ -867,59 +903,29 @@ export const createScheduler = (
       pending.delete(key);
       batch.push(q);
     }
-    if (batch.length === 0) return;
+    if (batch.length === 0) {
+      await Promise.all([...active]);
+      return;
+    }
     for (const { want } of batch) inflight.add(wantKey(want));
 
     // Lanes run concurrently; the slot limiter is what orders them, so a
     // background poll cannot hold a slot an interactive avatar needs.
-    // A failing lane is surfaced (same console surface as net.ts relay
-    // failures) and the settle still runs — a rejection here is our
-    // bug, not a relay's (queryRelay already resolves empty on relay
-    // errors), so swallowing it silently would ship it; wedging on it
-    // would freeze every later want behind a dead promise.
-    running = Promise.all(
+    // Batches do too: a want declared while another batch is in flight
+    // starts now instead of queueing behind its slowest lane. Dedupe is
+    // per want (`inflight`), never per batch.
+    const run: Promise<void> = Promise.all(
       LANES.map((lane) =>
-        runLane(lane, batch.filter((q) => q.lane === lane))
+        runLane(lane, batch.filter((q) => q.lane === lane), held)
           .catch((error: unknown) => console.error('[scheduler] lane failed:', error)),
       ),
-    ).then(() => {
-      const now = Date.now();
-      const settled: EntityKey[] = [];
-      const ctx = context();
-      let selfRelayListSettled = false;
-      for (const q of batch) {
-        const want = q.want;
-        const key = wantKey(want);
-        inflight.delete(key);
-        // A miss whose routing was never correct — the author's kind
-        // 10002 was unknown, so nothing went to their outbox — is not a
-        // verdict. It joins awaitingRoute: the next enqueue re-asks at
-        // the outbox once the list lands (bounded, see enqueue).
-        const misrouted =
-          !target.get(wantEntity(want) ?? '')?.event &&
-          want.type !== 'relayList' &&
-          routeOf(want, ctx) === undefined &&
-          (want.type === 'event'
-            ? !!want.author
-            : want.type === 'profile' || want.type === 'authorNotes' || want.type === 'authorActivity');
-        if (misrouted) awaitingRoute.set(key, awaitingRoute.get(key) ?? 0);
-        if (want.type === 'event') askedHints.set(key, new Set(want.hints ?? []).size);
-        if (want.type === 'relayList' && want.pubkey === ctx.pubkey) selfRelayListSettled = true;
-        satisfiedAt.set(key, now);
-        const entity = wantEntity(want);
-        if (entity) settled.push(entity);
-      }
-      // Settling after ingest, so a component never sees "asked and missing"
-      // in the same tick that the answer arrived.
-      target.settle(settled, now);
-      // Our own relay list settling (found or definitively absent) is
-      // what held private wants were waiting for.
-      if (selfRelayListSettled) reroute();
-    }).finally(() => {
-      running = undefined;
-    });
-
-    await running;
+    ).then(() => undefined);
+    active.add(run);
+    try {
+      await Promise.all([...active]);
+    } finally {
+      active.delete(run);
+    }
   };
   return {
     want: enqueue,
@@ -951,7 +957,7 @@ export const createScheduler = (
       awaitingRoute.clear();
       askedHints.clear();
       retried.clear();
-      running = undefined;
+      active.clear();
     },
   };
 

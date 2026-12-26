@@ -33,9 +33,11 @@ interface TestAppProps {
   children: React.ReactNode;
   /** Seed for synced user nostr state (follows, relay list). */
   userState?: Partial<UserState>;
+  /** App settings the test starts from. */
+  config?: Partial<AppConfig>;
 }
 
-export function TestApp({ children, userState }: TestAppProps) {
+export function TestApp({ children, userState, config }: TestAppProps) {
   const head = createHead();
 
   const queryClient = new QueryClient({
@@ -48,6 +50,7 @@ export function TestApp({ children, userState }: TestAppProps) {
   const defaultConfig: AppConfig = {
     theme: 'dark',
     discoveryRelays: DEFAULT_DISCOVERY_RELAYS,
+    networkMode: 'outbox',
     torEnabled: true,
     mediaEnabled: true,
     imageCompression: true,
@@ -57,6 +60,7 @@ export function TestApp({ children, userState }: TestAppProps) {
     clientTag: { mode: 'none', spoof: [...COMMON_CLIENTS] },
     mediaCacheMaxMb: 1024,
     mediaMaxDownloadMb: 32,
+    ...config,
   };
 
   return (

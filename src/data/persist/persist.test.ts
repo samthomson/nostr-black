@@ -296,6 +296,32 @@ describe('hydration', () => {
     expect(second.queryByKind(1).map((e) => e.created_at)).toEqual([104, 103]);
   });
 
+  it('keeps the feed’s newest notes, not the old ones a deep scroll wrote last', async () => {
+    const first = createStore();
+    const writer = createPersister(first, { flushMs: 60_000, eventWindow: 3 });
+    await writer.start();
+
+    // The top of the feed, then a deep scroll into month-old notes.
+    first.ingest(
+      Array.from({ length: 3 }, (_, i) => note(1_000 - i, String(i + 1))),
+      'wss://a/',
+    );
+    await writer.flush();
+    first.ingest([note(20, 'a'), note(10, 'b')], 'wss://a/');
+    await writer.flush();
+    await writer.stop();
+    await closeDatabase();
+
+    const second = createStore();
+    const reader = createPersister(second, { flushMs: 60_000, eventWindow: 3 });
+    await reader.start();
+
+    // A reload shows the top of the feed, and the cold-start seed with it.
+    expect(second.summary().events).toBe(3);
+    expect(second.queryByAuthors([ALICE], [1]).map((e) => e.created_at)).toEqual([1_000, 999, 998]);
+    await reader.stop();
+  });
+
   it('a rewritten row moves to the tail and is never evicted as old', async () => {
     const first = createStore();
     const writer = createPersister(first, { flushMs: 60_000, diskKeep: 3 });

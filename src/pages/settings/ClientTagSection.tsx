@@ -3,6 +3,7 @@ import { COMMON_CLIENTS } from '@/lib/clientTag';
 import { ChipInput } from '@/components/ui/chip-input';
 import { Button } from '@/components/ui/button';
 import { Section } from './Section';
+import { ModeOption } from './ModeOption';
 
 const MODES = [
   { value: 'none', label: 'no client tag', hint: 'none published (default)' },
@@ -10,30 +11,6 @@ const MODES = [
   { value: 'spoof', label: 'spoof to…', hint: 'sign events as one of the clients below, picked per event' },
 ] as const;
 
-/** One radio row of the client-tag choice. */
-const ModeOption = ({
-  label,
-  hint,
-  checked,
-  onPick,
-}: {
-  label: string;
-  hint: string;
-  checked: boolean;
-  onPick: () => void;
-}) => (
-  <label className="flex cursor-pointer items-center gap-2 text-sm">
-    <input
-      type="radio"
-      name="client-tag-mode"
-      className="size-4 accent-foreground"
-      checked={checked}
-      onChange={onPick}
-    />
-    <span>{label}</span>
-    <span className="text-muted-foreground text-xs">{hint}</span>
-  </label>
-);
 
 /** The client tag stamped on everything this app broadcasts — published
  * metadata, so it is always a deliberate choice. */
@@ -62,6 +39,7 @@ export const ClientTagSection = () => {
         {MODES.map((mode) => (
           <ModeOption
             key={mode.value}
+            name="client-tag-mode"
             label={mode.label}
             hint={mode.hint}
             checked={policy.mode === mode.value}

@@ -16,6 +16,7 @@ const LEGACY_REACTION_PRESETS = ['+', '❤', '😂', '🙏', '🔥', '👏', '�
 const AppConfigSchema = z.object({
   theme: z.enum(['dark', 'light', 'system']),
   discoveryRelays: z.array(z.url()),
+  networkMode: z.enum(['outbox', 'hybrid', 'relays']),
   torEnabled: z.boolean(),
   mediaEnabled: z.boolean(),
   imageCompression: z.boolean(),

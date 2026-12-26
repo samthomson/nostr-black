@@ -10,6 +10,7 @@ import { useStoreSummary } from '@/data/hooks/useStoreSummary';
 import { hostOf } from '@/lib/format';
 import { store } from '@/data/store';
 import { parseRelayList } from '@/lib/outbox';
+import { canonicalRelayUrl } from '@/data/routing';
 
 /** Per-relay view: all queries to one relay grouped into one row. */
 interface RelayGroup {
@@ -110,8 +111,9 @@ const DebugBody = () => {
       const list = parseRelayList(store.getReplaceable(10002, pubkey));
       if (!list || (list.write.length === 0 && list.read.length === 0)) continue;
       listed += 1;
-      for (const url of new Set([...list.write, ...list.read])) {
-        relayUse.set(url, (relayUse.get(url) ?? 0) + 1);
+      for (const raw of new Set([...list.write, ...list.read])) {
+        const url = canonicalRelayUrl(raw);
+        if (url) relayUse.set(url, (relayUse.get(url) ?? 0) + 1);
       }
     }
     const shared = [...relayUse.values()].filter((n) => n > 1).length;

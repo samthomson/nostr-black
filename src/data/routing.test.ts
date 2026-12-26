@@ -5,6 +5,9 @@ import {
   tierRelays,
   myReadRelays,
   myWriteRelays,
+  relayListGroups,
+  replaceableGroups,
+  canonicalRelayUrl,
   DISCOVERABLE_KINDS,
   type RoutingContext,
   type RelayEntry,
@@ -14,6 +17,7 @@ import type { RelayList } from '@/lib/outbox';
 const DISCOVERY = ['wss://discovery.one/', 'wss://discovery.two/'];
 
 const ctx = (over: Partial<RoutingContext> = {}): RoutingContext => ({
+  mode: 'outbox',
   myRelays: [],
   discovery: DISCOVERY,
   authorRelays: new Map(),
@@ -28,6 +32,7 @@ const list = (write: string[], read: string[] = []): RelayList => ({ read, write
 const ALICE = 'a'.repeat(64);
 const BOB = 'b'.repeat(64);
 const CAROL = 'c'.repeat(64);
+const ME = 'e'.repeat(64);
 
 describe('myReadRelays / myWriteRelays', () => {
   it('falls back to discovery until the user list is synced', () => {
@@ -297,5 +302,157 @@ describe('flattenPlan', () => {
       ctx({ myRelays: [entry('wss://mine/')], authorRelays }),
     );
     expect(flattenPlan(plan)).toEqual(['wss://shared/', 'wss://mine/', ...DISCOVERY]);
+  });
+});
+
+describe('one relay, one spelling', () => {
+  it('normalises host case, default port and the empty path; keeps a path and a query', () => {
+    expect(canonicalRelayUrl('wss://Relay.Example')).toBe('wss://relay.example/');
+    expect(canonicalRelayUrl('wss://relay.example:443/')).toBe('wss://relay.example/');
+    expect(canonicalRelayUrl('wss://relay.example/nostr')).toBe('wss://relay.example/nostr');
+    expect(canonicalRelayUrl('wss://relay.example/?token=abc')).toBe('wss://relay.example/?token=abc');
+    expect(canonicalRelayUrl('wss://relay.example:8443')).toBe('wss://relay.example:8443/');
+  });
+
+  it('never lets a non-websocket url become a connection', () => {
+    for (const hostile of ['javascript:alert(1)', 'http://plaintext/', 'relay.example.com', 'wss://', ' file:///etc/passwd']) {
+      expect(canonicalRelayUrl(hostile)).toBeUndefined();
+    }
+  });
+
+  it('asks a relay once however many ways a follow spelled it', () => {
+    const sloppy = new Map<string, RelayList>([
+      [ALICE, list(['wss://Relay.example', 'wss://relay.example/', 'wss://relay.example:443/'])],
+      [BOB, list(['wss://relay.example'])],
+    ]);
+    const plan = relayPlan({ kind: 'manyAuthors', authors: [ALICE, BOB] }, ctx({ authorRelays: { get: (p) => sloppy.get(p) } }));
+    expect(flattenPlan(plan)).toEqual(['wss://relay.example/']);
+    expect([...plan.tiers[0]!.groups.get('wss://relay.example/')!].sort()).toEqual([ALICE, BOB].sort());
+  });
+});
+
+describe('replaceable lookups, served first', () => {
+  const lists = new Map<string, RelayList>([
+    [ALICE, list(['wss://a1/', 'wss://a2/', 'wss://a3/', 'wss://served/'])],
+    [BOB, list(['wss://b1/'])],
+  ]);
+  const outbox = (over: Partial<RoutingContext> = {}): RoutingContext =>
+    ctx({ myRelays: [entry('wss://mine/')], authorRelays: { get: (p) => lists.get(p) }, ...over });
+  const served = new Map<string, readonly string[]>([[ALICE, ['wss://served/']]]);
+
+  it('asks an author only where their notes were already found, and says so', () => {
+    const { groups, unroutable, narrow } = replaceableGroups(outbox(), [ALICE, BOB], served);
+    expect(narrow).toEqual([ALICE]);
+    expect(unroutable).toEqual([]);
+    expect([...groups.get('wss://served/')!]).toEqual([ALICE]);
+    expect(groups.has('wss://a1/')).toBe(false);
+    // An author with no notes seen yet is asked at their whole write list.
+    expect([...groups.get('wss://b1/')!]).toEqual([BOB]);
+  });
+
+  it('falls back to the whole write list when told nothing about where they were served', () => {
+    const { groups, narrow } = replaceableGroups(outbox(), [ALICE], new Map());
+    expect(narrow).toEqual([]);
+    expect([...groups.keys()]).toContain('wss://a1/');
+  });
+
+  it('is an outbox rule only — the other modes have one read set', () => {
+    const { groups, narrow } = replaceableGroups(outbox({ mode: 'hybrid' }), [ALICE], served);
+    expect(narrow).toEqual([]);
+    expect([...groups.keys()]).toEqual(DISCOVERY);
+  });
+});
+
+describe('network mode: hybrid', () => {
+  const lists = new Map<string, RelayList>([[ALICE, list(['wss://alice/'])]]);
+  const authorRelays = { get: (pubkey: string) => lists.get(pubkey) };
+  const hybrid = (over: Partial<RoutingContext> = {}): RoutingContext =>
+    ctx({ mode: 'hybrid', authorRelays, ...over });
+
+  it('asks the configured list for everyone at once, never each author’s outbox', () => {
+    const plan = relayPlan({ kind: 'manyAuthors', authors: [ALICE, BOB] }, hybrid());
+    expect([...plan.tiers[0].groups.keys()]).toEqual(DISCOVERY);
+    for (const authors of plan.tiers[0].groups.values()) expect(authors).toEqual([ALICE, BOB]);
+  });
+
+  it('reads a stranger’s events from the configured list only', () => {
+    expect(flattenPlan(relayPlan({ kind: 'oneAuthor', pubkey: ALICE }, hybrid()))).toEqual(DISCOVERY);
+    const plan = relayPlan({ kind: 'resolveById', id: 'note1', author: ALICE }, hybrid());
+    expect(plan.tiers.map(tierRelays)).toEqual([DISCOVERY]);
+  });
+
+  it('keeps our own events on our write relays as well as the list', () => {
+    const plan = relayPlan(
+      { kind: 'oneAuthor', pubkey: ALICE },
+      hybrid({ pubkey: ALICE, myRelays: [entry('wss://mine/')] }),
+    );
+    expect(tierRelays(plan.tiers[0])).toEqual(['wss://mine/', ...DISCOVERY]);
+  });
+
+  it('resolves an id on its hints first, then the list', () => {
+    const plan = relayPlan({ kind: 'resolveById', id: 'note1', hints: ['wss://hint/'] }, hybrid());
+    expect(plan.tiers.map(tierRelays)).toEqual([['wss://hint/'], DISCOVERY]);
+  });
+
+  it('sends every broadcast to the list plus our write relays, whatever the kind', () => {
+    const world = hybrid({ myRelays: [entry('wss://mine/')] });
+    const parent = { foundOn: ['wss://elsewhere/'], author: ALICE };
+    for (const kind of [1, 7, 10000, 1370, 0, 10002]) {
+      const plan = relayPlan({ kind: 'publish', eventKind: kind, parent }, world);
+      expect(flattenPlan(plan)).toEqual(['wss://mine/', ...DISCOVERY]);
+    }
+  });
+
+  it('looks up others’ kind 10002 on the list only', () => {
+    const groups = relayListGroups(hybrid(), [ALICE]);
+    expect([...groups.keys()]).toEqual(DISCOVERY);
+    expect([...groups.get(DISCOVERY[0])!]).toEqual([ALICE]);
+  });
+
+  it('asks the list for others’ profiles without queueing anyone as unroutable', () => {
+    const { groups, unroutable } = replaceableGroups(hybrid(), [ALICE, CAROL]);
+    expect(unroutable).toEqual([]);
+    expect([...groups.keys()]).toEqual(DISCOVERY);
+    expect([...groups.get(DISCOVERY[0])!].sort()).toEqual([ALICE, CAROL].sort());
+  });
+});
+
+describe('network mode: relays', () => {
+  const relays = (over: Partial<RoutingContext> = {}): RoutingContext => ctx({ mode: 'relays', ...over });
+
+  it('reads and writes through the list even with a synced NIP-65 list', () => {
+    const world = relays({ myRelays: [entry('wss://mine/'), entry('wss://writeonly/', false, true)] });
+    expect(myReadRelays(world)).toEqual(DISCOVERY);
+    expect(myWriteRelays(world)).toEqual(DISCOVERY);
+    expect(flattenPlan(relayPlan({ kind: 'bootstrap', pubkey: ALICE }, world))).toEqual(DISCOVERY);
+  });
+
+  it('publishes everything to the list, once', () => {
+    const plan = relayPlan({ kind: 'publish', eventKind: 1 }, relays({ myRelays: [entry('wss://mine/')] }));
+    expect(flattenPlan(plan)).toEqual(DISCOVERY);
+  });
+
+  it('routes our own notes through the list, not the NIP-65 write relays', () => {
+    const world = relays({ pubkey: ALICE, myRelays: [entry('wss://mine/')] });
+    expect(flattenPlan(relayPlan({ kind: 'oneAuthor', pubkey: ALICE }, world))).toEqual(DISCOVERY);
+  });
+});
+
+describe('replaceableGroups / relayListGroups (outbox)', () => {
+  const lists = new Map<string, RelayList>([[ALICE, list(['wss://alice/'])]]);
+  const outbox = (over: Partial<RoutingContext> = {}): RoutingContext =>
+    ctx({ myRelays: [entry('wss://mine/')], authorRelays: { get: (pubkey) => lists.get(pubkey) }, ...over });
+
+  it('routes a known author to their outbox and reports the unknown one, asked on our read relays', () => {
+    const { groups, unroutable } = replaceableGroups(outbox(), [ALICE, BOB]);
+    expect(unroutable).toEqual([BOB]);
+    expect([...groups.get('wss://alice/')!]).toEqual([ALICE]);
+    expect([...groups.get('wss://mine/')!]).toEqual([BOB]);
+  });
+
+  it('puts our own pubkey on the bootstrap relays', () => {
+    const { groups } = replaceableGroups(outbox({ pubkey: ME }), [ME, ALICE]);
+    expect([...groups.get('wss://mine/')!]).toEqual([ME]);
+    expect([...groups.get(DISCOVERY[0])!]).toEqual([ME]);
   });
 });

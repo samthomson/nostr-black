@@ -12,6 +12,7 @@ import { AppProvider } from '@/components/AppProvider';
 import { UserStateProvider } from '@/components/UserStateProvider';
 import { AppConfig } from '@/contexts/AppContext';
 import { DEFAULT_DISCOVERY_RELAYS } from '@/lib/appRelays';
+import { DEFAULT_NETWORK_MODE } from '@/data/routing';
 import { FEED_KINDS } from '@/data/feed/spec';
 import { COMMON_CLIENTS } from '@/lib/clientTag';
 import { QueryDevtools } from '@/components/QueryDevtools';
@@ -38,6 +39,7 @@ const queryClient = new QueryClient({
 const defaultConfig: AppConfig = {
   theme: "dark",
   discoveryRelays: DEFAULT_DISCOVERY_RELAYS,
+  networkMode: DEFAULT_NETWORK_MODE,
   torEnabled: true,
   mediaEnabled: true,
   imageCompression: true,

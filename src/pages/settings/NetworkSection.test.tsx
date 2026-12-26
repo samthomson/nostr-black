@@ -12,6 +12,11 @@ const Probe = () => {
   return <span data-testid="discovery">{config.discoveryRelays.join(',')}</span>;
 };
 
+const Mode = () => {
+  const { config } = useAppContext();
+  return <span data-testid="mode">{config.networkMode}</span>;
+};
+
 /** The discovery editor's add-row — second in the DOM, after the NIP-65 list. */
 const discoveryEditor = async () => {
   const input = (await screen.findAllByPlaceholderText('wss://relay.example.com'))[1]!;
@@ -61,5 +66,23 @@ describe('NetworkSection discovery relays', () => {
 
     expect(screen.queryByText('wss://temp.example.com/')).toBeNull();
     expect(screen.getByTestId('discovery')).toHaveTextContent(DEFAULT_DISCOVERY_RELAYS.join(','));
+  });
+});
+
+describe('NetworkSection network mode', () => {
+  it('starts on full outbox and persists a switch', async () => {
+    const user = userEvent.setup();
+    render(
+      <TestApp>
+        <NetworkSection />
+        <Mode />
+      </TestApp>,
+    );
+
+    expect(screen.getByTestId('mode')).toHaveTextContent('outbox');
+    await user.click(screen.getByRole('radio', { name: /^hybrid/ }));
+    expect(screen.getByTestId('mode')).toHaveTextContent('hybrid');
+    await user.click(screen.getByRole('radio', { name: /^set relays/ }));
+    expect(screen.getByTestId('mode')).toHaveTextContent('relays');
   });
 });

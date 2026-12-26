@@ -10,16 +10,20 @@ import { useVisibility } from '@/data/hooks/useVisibility';
 import { useColumns } from '@/components/columns/columnsState';
 
 /**
- * The feed: your follows' notes as sealed pages, newest first.
+ * The feed: your follows' notes as pages of time, newest first.
  *
- * Pages never reorder once shown. Notes that arrive while you read are
- * buffered behind a control rather than spliced in around you, and
- * accepting them keeps the note you were reading exactly where it was.
+ * A page's order never changes, but it keeps filling in: a relay that
+ * answers after the page is on screen has its notes slot in by time.
+ * Above the viewport that only makes the page taller — the first visible
+ * note is pinned where it was, so the reader's eyes never move. Notes
+ * newer than the top are buffered behind a control rather than spliced
+ * in around you, and accepting them keeps the note you were reading
+ * exactly where it was.
  *
  * While note panes are open the feed is backdrop — dimmed, click-to-close
  * — so its list is FROZEN at exactly what was on screen when the pane
- * opened. Live churn (page merges, eviction) would otherwise pull the
- * anchored note out from under its pin.
+ * opened. Live churn (notes filling in) would otherwise pull the anchored
+ * note out from under its pin.
  */
 export const Feed = () => {
   const {
@@ -32,18 +36,30 @@ export const Feed = () => {
   if (active && frozen === null) setFrozen(notes);
   if (!active && frozen !== null) setFrozen(null);
   const shown = frozen ?? notes;
-  // Accepting buffered notes inserts them above the viewport, which pushes
-  // everything down by exactly the height added. Measuring before and
-  // correcting after cancels that out: the note being read stays under the
-  // reader's eyes and the new material stacks above, to scroll up to.
-  const heightBeforeAccept = useRef<number | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  /** The first note reaching below the top edge, and where it sat at the last commit. */
+  const anchor = useRef<{ id: string; top: number } | null>(null);
 
   useLayoutEffect(() => {
-    if (heightBeforeAccept.current === null) return;
-    const grew = document.documentElement.scrollHeight - heightBeforeAccept.current;
-    heightBeforeAccept.current = null;
-    if (grew > 0) window.scrollBy(0, grew);
-  }, [notes.length]);
+    const node = list.current;
+    if (!node) return;
+    const held = anchor.current;
+    // Mid-feed, whatever was inserted above is cancelled out by scrolling
+    // by exactly the distance the pinned note moved. At the very top there
+    // is no position to keep: new notes are what the reader came for.
+    if (held && window.scrollY > 48) {
+      const pinned = node.querySelector<HTMLElement>(`[data-note-id="${held.id}"]`);
+      if (pinned) {
+        const moved = pinned.getBoundingClientRect().top - held.top;
+        if (moved !== 0) window.scrollBy(0, moved);
+      }
+    }
+    const first = [...node.querySelectorAll<HTMLElement>('[data-note-id]')]
+      .find((note) => note.getBoundingClientRect().bottom > 0);
+    anchor.current = first
+      ? { id: first.dataset.noteId!, top: first.getBoundingClientRect().top }
+      : null;
+  }, [shown]);
 
   // At the top there is no reading position to preserve — hold-back is
   // only for notes that would jump the viewport while you are mid-feed.
@@ -57,10 +73,7 @@ export const Feed = () => {
     return () => window.removeEventListener('scroll', maybe);
   }, [pending.length, acceptPending]);
 
-  const accept = useCallback(() => {
-    heightBeforeAccept.current = document.documentElement.scrollHeight;
-    acceptPending();
-  }, [acceptPending]);
+  const accept = useCallback(() => acceptPending(), [acceptPending]);
 
   const emptyCard = (text: string) => (
     <Card className="border-dashed">
@@ -81,9 +94,11 @@ export const Feed = () => {
       )}
       {isLoading && shown.length === 0 && <Loading text="loading notes" />}
 
-      {shown.map((event) => (
-        <FeedNote key={event.id} event={event} />
-      ))}
+      <div ref={list} className="space-y-3">
+        {shown.map((event) => (
+          <FeedNote key={event.id} event={event} />
+        ))}
+      </div>
 
       {!active && shown.length > 0 && !exhausted && (
         <button
@@ -120,7 +135,7 @@ const FeedNote = memo(function FeedNote({ event }: { event: NostrEvent }) {
   const { foundOn, route } = useProvenance(event.id);
   const visible = useVisibility(event);
   return (
-    <div ref={visible}>
+    <div ref={visible} data-note-id={event.id}>
       <Note event={event} foundOn={foundOn} route={route} />
     </div>
   );

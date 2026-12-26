@@ -103,3 +103,21 @@ describe('useAuthorNotes', () => {
     expect(noteCalls.every(([, filters]) => filters[0].authors?.includes(ALICE))).toBe(true);
   });
 });
+
+describe('useAuthorNotes — network mode', () => {
+  it('hybrid: asks the configured list for the notes at once — no kind 10002 first', async () => {
+    queryRelay.mockImplementation(async (_url, filters) =>
+      filters[0].kinds?.some((k) => FEED_KINDS.includes(k)) ? [note('2', 300)] : []);
+
+    render(
+      <TestApp config={{ networkMode: 'hybrid', discoveryRelays: ['wss://set/'] }}>
+        <Notes />
+      </TestApp>,
+    );
+    await settle();
+
+    expect(screen.getByTestId('notes')).toHaveTextContent('2');
+    expect(queryRelay.mock.calls.map(([url]) => url)).toEqual(['wss://set/']);
+    expect(queryRelay.mock.calls.some(([, filters]) => filters[0].kinds?.includes(10002))).toBe(false);
+  });
+});

@@ -1,4 +1,5 @@
 import { createFeedEngine, type FeedEngine } from './engine';
+import type { NetworkMode } from '@/data/routing';
 import { FEED_KINDS, followsFeed } from './spec';
 
 /**
@@ -17,6 +18,8 @@ const kinds = new Map<string, readonly number[]>();
 const builtFrom = new Map<string, string>();
 /** The kind list each feed's current pages were built from. */
 const builtFromKinds = new Map<string, string>();
+/** The network mode each feed's current pages were built under. */
+const builtFromMode = new Map<string, NetworkMode>();
 
 export const feedEngine = (id: string): FeedEngine => {
   const existing = engines.get(id);
@@ -66,6 +69,19 @@ export const syncFeedKinds = (id: string, next: readonly number[]): void => {
   engine.reset();
 };
 
+/**
+ * Point a feed at a network mode. Pages sealed under another mode were
+ * read from other relays, so they are dropped — the same rule as authors
+ * and kinds — and the feed rebuilds from the new read set at once.
+ */
+export const syncFeedMode = (id: string, next: NetworkMode): void => {
+  const engine = feedEngine(id);
+  if (builtFromMode.get(id) === next) return;
+
+  builtFromMode.set(id, next);
+  engine.reset();
+};
+
 /** The broadcast queue ingested events: every live feed re-checks the
  * store for anything above its ceiling — own notes and burner notes land
  * on screen the moment their publish succeeds, not at the next poll. */
@@ -80,4 +96,5 @@ export const clearFeeds = (): void => {
   kinds.clear();
   builtFrom.clear();
   builtFromKinds.clear();
+  builtFromMode.clear();
 };

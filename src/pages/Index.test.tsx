@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import type { NostrEvent, NostrFilter } from '@nostrify/nostrify';
 import { store } from '@/data/store';
 import { scheduler } from '@/data/scheduler';
@@ -142,18 +142,18 @@ describe('Index logged out', () => {
 describe('Index outbox feed (logged in)', () => {
   beforeEach(() => {
     mockUser = { pubkey: USER };
-    authorRelays = { [A]: ['wss://one.example'], [B]: ['wss://two.example'] };
+    authorRelays = { [A]: ['wss://one.example/'], [B]: ['wss://two.example/'] };
   });
 
   it('queries notes only on the relays each followed author declared', async () => {
     const JUNK = 'z'.repeat(64);
     notesByRelay = {
-      'wss://one.example': [
+      'wss://one.example/': [
         event(1, A, 'note from a', [], 1700000900),
         // a buggy or hostile relay serving someone we don't follow
         event(1, JUNK, 'unrequested junk', [], 1700000901),
       ],
-      'wss://two.example': [event(1, B, 'note from b', [], 1700000600)],
+      'wss://two.example/': [event(1, B, 'note from b', [], 1700000600)],
     };
 
     render(
@@ -167,8 +167,8 @@ describe('Index outbox feed (logged in)', () => {
     expect(screen.queryByText('unrequested junk')).toBeNull();
 
     expect([...new Set(feedCalls().map((c) => c.url))].sort()).toEqual([
-      'wss://one.example',
-      'wss://two.example',
+      'wss://one.example/',
+      'wss://two.example/',
     ]);
     // The firehose shape (a feed query without authors) must never be sent.
     expect(feedCalls().every((c) => (c.filters[0].authors ?? []).length > 0)).toBe(true);
@@ -176,11 +176,11 @@ describe('Index outbox feed (logged in)', () => {
   });
 
   it('shows every relay a note was found on, not just one', async () => {
-    authorRelays = { [A]: ['wss://one.example', 'wss://two.example'] };
+    authorRelays = { [A]: ['wss://one.example/', 'wss://two.example/'] };
     const note = event(1, A, 'multi-relay note', [], 1700000700);
     notesByRelay = {
-      'wss://one.example': [note],
-      'wss://two.example': [note],
+      'wss://one.example/': [note],
+      'wss://two.example/': [note],
     };
 
     render(
@@ -219,7 +219,7 @@ describe('Index outbox feed (logged in)', () => {
     store.ingest([
       event(10002, A, '', [['r', 'wss://one.example']], 1700000600),
       cached,
-    ], 'wss://one.example');
+    ], 'wss://one.example/');
     await writer.flush();
     await writer.stop();
     await closeDatabase();
@@ -237,8 +237,8 @@ describe('Index outbox feed (logged in)', () => {
 
   it('shows your own burner note the moment its broadcast lands in the store', async () => {
     mockUser = { pubkey: USER };
-    authorRelays = { [A]: ['wss://one.example'] };
-    notesByRelay = { 'wss://one.example': [event(1, A, 'followed note', [], 1700000700)] };
+    authorRelays = { [A]: ['wss://one.example/'] };
+    notesByRelay = { 'wss://one.example/': [event(1, A, 'followed note', [], 1700000700)] };
 
     render(
       <TestApp userState={{ follows: { pubkeys: [A], updatedAt: 1 } }}>
@@ -251,12 +251,52 @@ describe('Index outbox feed (logged in)', () => {
     // and the composer remembered the burner pubkey.
     const burnerNote = event(1, 'b'.repeat(64), 'note from my burner', [], 1700000900);
     rememberBurner(USER, burnerNote.pubkey);
-    store.ingest([burnerNote], 'wss://one.example');
+    store.ingest([burnerNote], 'wss://one.example/');
     refreshFeeds();
 
     expect(await screen.findByText('note from my burner', {}, { timeout: 3000 })).toBeTruthy();
     // The burner has no relay list, so no outbox query is ever sent for it.
     expect(feedCalls().every((c) => (c.filters[0].authors ?? []).every((a) => a !== burnerNote.pubkey))).toBe(true);
+  });
+
+  it('pins the first visible note when a late arrival fills in above it', async () => {
+    const above = event(1, A, 'above the viewport', [], 1700000900);
+    const pinned = event(1, A, 'the note being read', [], 1700000700);
+    notesByRelay = { 'wss://one.example/': [above, pinned] };
+    // Where each note sits: the first is scrolled past, the second is at the top of the viewport.
+    const tops: Record<string, number> = { [above.id]: -150, [pinned.id]: 100 };
+    const rects = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const top = tops[this.getAttribute('data-note-id') ?? ''] ?? 0;
+      return { top, bottom: top + 100, left: 0, right: 0, width: 0, height: 100, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    });
+    const scrollY = vi.spyOn(window, 'scrollY', 'get').mockReturnValue(500);
+    const scrollBy = vi.spyOn(window, 'scrollBy').mockImplementation(() => {});
+    try {
+      render(
+        <TestApp userState={{ follows: { pubkeys: [A], updatedAt: 1 } }}>
+          <PublicFeed />
+        </TestApp>,
+      );
+      expect(await screen.findByText('the note being read', {}, { timeout: 3000 })).toBeTruthy();
+      expect(scrollBy).not.toHaveBeenCalled();
+
+      // A relay that answered late has a note between the two: it fills the page in by time,
+      // pushing the pinned note down by exactly its own height.
+      const late = event(1, A, 'arrived late', [], 1700000800);
+      tops[late.id] = 0;
+      tops[pinned.id] = 200;
+      act(() => {
+        store.ingest([late], 'wss://two.example/');
+        refreshFeeds();
+      });
+
+      expect(await screen.findByText('arrived late')).toBeTruthy();
+      expect(scrollBy).toHaveBeenCalledWith(0, 100);
+    } finally {
+      rects.mockRestore();
+      scrollY.mockRestore();
+      scrollBy.mockRestore();
+    }
   });
 
   it('shows follow-list-not-found when no kind 3 exists, and never claims zero follows', async () => {

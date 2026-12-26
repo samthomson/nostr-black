@@ -1,7 +1,7 @@
 import type { NostrEvent } from '@nostrify/nostrify';
 import { parseRelayList, type RelayList } from '@/lib/outbox';
 import { store, type EventStore } from './store';
-import type { AuthorRelays, RoutingContext, SelfRelays } from './routing';
+import { DEFAULT_NETWORK_MODE, type AuthorRelays, type RoutingContext, type SelfRelays } from './routing';
 
 /**
  * Assembles the routing context: who we are and where we read/write, plus
@@ -16,7 +16,7 @@ import type { AuthorRelays, RoutingContext, SelfRelays } from './routing';
 
 export type Self = SelfRelays;
 
-const EMPTY_SELF: Self = { pubkey: undefined, myRelays: [], discovery: [] };
+const EMPTY_SELF: Self = { pubkey: undefined, myRelays: [], discovery: [], mode: DEFAULT_NETWORK_MODE };
 
 let current: Self = EMPTY_SELF;
 

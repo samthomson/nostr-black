@@ -33,7 +33,7 @@ export function usePublishRelayList() {
       // what changes where we write, so it has to reach the relays it names.
       await publish(event, flattenPlan(relayPlan(
         { kind: 'publish', eventKind: event.kind },
-        { myRelays: relays, discovery: config.discoveryRelays, authorRelays: new Map() },
+        { mode: config.networkMode, myRelays: relays, discovery: config.discoveryRelays, authorRelays: new Map() },
       )));
 
       updateUser((current) => ({

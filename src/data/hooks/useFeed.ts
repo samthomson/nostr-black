@@ -4,9 +4,10 @@ import { useUserState } from '@/hooks/useUserState';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useAppContext } from '@/hooks/useAppContext';
 import { useEntities, useEntity } from '@/data/hooks/useEntity';
-import { feedEngine, syncFeedAuthors, syncFeedKinds } from '@/data/feed/registry';
+import { feedEngine, syncFeedAuthors, syncFeedKinds, syncFeedMode } from '@/data/feed/registry';
 import { useMyBurners } from '@/auth/burners';
 import type { FeedState } from '@/data/feed/engine';
+import { persister } from '@/data/persist/persist';
 
 /** Polling is cheap over a warm socket, but a Tor circuit is not. */
 const POLL_MS = { tor: 180_000, direct: 45_000 };
@@ -31,6 +32,9 @@ export const useFeed = (): Feed => {
   const { state: userState, relaySyncedAt } = useUserState();
   const { user } = useCurrentUser();
   const { config } = useAppContext();
+  const mode = config.networkMode;
+  // Only the outbox needs anyone's kind 10002: the other modes read one list.
+  const outbox = mode === 'outbox';
   // Enabled feed kinds come from config; the header dropdown toggles them.
   const feedKinds = config.feedKinds;
   const kindsKey = [...feedKinds].sort((a, b) => a - b).join(',');
@@ -61,12 +65,13 @@ export const useFeed = (): Feed => {
 
   // Outbox routing is only as good as the authors' NIP-65 lists, so the
   // feed declares them as wants of its own rather than hoping something
-  // else fetched them first.
-  const relayLists = useEntities('relayList', authors, 'prefetch');
+  // else fetched them first — and waits for them before the first page,
+  // or that page would seal around whoever arrived first.
+  const relayLists = useEntities('relayList', outbox ? authors : [], 'prefetch');
   const routedCount = [...relayLists.values()].filter(
     (entry) => entry.event !== undefined || entry.settledAt !== undefined,
   ).length;
-  const routedAll = authors.length === 0 || routedCount === authors.length;
+  const routedAll = !outbox || authors.length === 0 || routedCount === authors.length;
 
   const [routingKey, setRoutingKey] = useState(authorKey);
   const [routingGaveUp, setRoutingGaveUp] = useState(false);
@@ -88,11 +93,18 @@ export const useFeed = (): Feed => {
 
   useEffect(() => {
     syncFeedAuthors(FOLLOWS, authors);
-  }, [authors, authorKey]);
-
+    syncFeedMode(FOLLOWS, mode);
+  }, [authors, authorKey, mode]);
   useEffect(() => {
     syncFeedKinds(FOLLOWS, feedKinds);
   }, [feedKinds]);
+
+  // Disk lands after the first network page has usually started. Seed
+  // from it the moment it does: that page replaces the seed when it seals.
+  useEffect(() => {
+    if (persister.isReady()) engine.absorbStore();
+    return persister.subscribeReady(() => engine.absorbStore());
+  }, [engine]);
 
   // Asking before routing is known means asking nobody. Asking again after
   // a page that reached nobody means asking nobody twice, so the trigger
@@ -101,7 +113,7 @@ export const useFeed = (): Feed => {
   const topRequested = useRef('');
   useEffect(() => {
     topRequested.current = '';
-  }, [authorKey, kindsKey]);
+  }, [authorKey, kindsKey, mode]);
 
   useEffect(() => {
     if (authorKey.length === 0 || state.loading) return;

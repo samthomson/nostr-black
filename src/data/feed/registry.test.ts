@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { clearFeeds, feedEngine, syncFeedAuthors, syncFeedKinds } from './registry';
+import { clearFeeds, feedEngine, syncFeedAuthors, syncFeedKinds, syncFeedMode } from './registry';
 
 const A = 'a'.repeat(64);
 const B = 'b'.repeat(64);
@@ -76,5 +76,29 @@ describe('feed registry', () => {
     const before = feedEngine('home');
     clearFeeds();
     expect(feedEngine('home')).not.toBe(before);
+  });
+});
+
+describe('feed registry — network mode', () => {
+  it('drops sealed pages when the network mode changes', () => {
+    const engine = feedEngine('home');
+    syncFeedMode('home', 'outbox');
+
+    let resets = 0;
+    engine.subscribe(() => (resets += 1));
+
+    syncFeedMode('home', 'hybrid');
+    expect(resets).toBe(1);
+  });
+
+  it('does not reset for the same mode, so a remount keeps the feed', () => {
+    const engine = feedEngine('home');
+    syncFeedMode('home', 'hybrid');
+
+    let resets = 0;
+    engine.subscribe(() => (resets += 1));
+
+    syncFeedMode('home', 'hybrid');
+    expect(resets).toBe(0);
   });
 });

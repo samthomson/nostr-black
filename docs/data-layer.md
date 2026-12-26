@@ -1,7 +1,8 @@
 # Data layer design
 
-Status: phases 1–7 (routing, transport, store, feed, persist, resolver, thread) done. Plan of record for the app is
-`README.md`; this document covers only how data is fetched, cached, ordered and resolved.
+Status: phases 1–8 (routing, transport, store, feed, persist, resolver, thread, network modes and
+outbox waves) done. Plan of record for the app is `README.md`; this document covers only how data
+is fetched, cached, ordered and resolved.
 
 ## Why
 
@@ -66,6 +67,7 @@ src/data/
     feed/
         spec.ts         FeedSpec
         seal.ts         watermark + page sealing (pure)
+        rank.ts         which relays a feed asks first (pure)
         engine.ts       pages, cursor, polling, pending buffer
     hooks/
         useEvent.ts
@@ -98,19 +100,54 @@ export interface RelayPlan {
 }
 ```
 
-| intent | relays |
-|---|---|
-| `bootstrap` | discovery relays only. my kind 0, 3, 10002 — nothing else is known yet |
-| `manyAuthors` | outbox union of authors' write relays, grouped so each relay is asked only for the authors it serves |
-| `oneAuthor` | that author's write relays, plus any relay hints |
-| `resolveById` | hints, then my read relays, then the author's write relays. first tier with a hit wins. ours come before the author's because they are few, already warm, and need no kind 10002 lookup to discover |
-| `engagement` | the relays the targets were *found on*, grouped so each is asked only about the notes it served. an opened thread adds the root author's read relays. see below |
-| `publish` | my write relays. if the event is identity/replaceable (0, 3, 10002, 10063, NIP-51 lists) also the discovery relays |
+### Network modes
 
-`buildRelayGroups` already implements `manyAuthors` correctly and survives intact. Authors with no
-NIP-65 list are not queried — we never fall back to a firehose.
+The settings "network mode" is part of `RoutingContext`, and every intent reads it:
 
-Routing is pure and table-tested. No hook, no context, no network.
+| mode | own events (0, 3, 10002, 10063, 10000, private kinds) | everyone else's events | broadcast |
+|---|---|---|---|
+| `outbox` (default) | my NIP-65 relays, discovery until synced | each author's declared write relays | my write relays; identity kinds also discovery; engagement also the parent's audience |
+| `hybrid` | my NIP-65 relays, discovery until synced | the configured relay list | the configured list + my write relays |
+| `relays` | the configured relay list — NIP-65 never routes | the configured relay list | the configured list |
+
+Only outbox mode looks anyone's kind 10002 up unprompted: the feed waits for every follow's
+list before its first page, an unknown author's profile queues their list, an event want queues
+its author's. The other modes have one read set and ask it directly — no relay-list pass, no
+gate. In `relays` mode nothing waits for our own list either, because it never routes.
+
+| intent | outbox | hybrid / relays |
+|---|---|---|
+| `bootstrap` | my write relays + discovery: my kind 0, 3, 10002 — nothing else is known yet | the same (in `relays` that is discovery alone, since my write relays *are* discovery) |
+| `manyAuthors` | outbox union of authors' write relays, grouped so each relay is asked only for the authors it serves | every configured relay asked for everyone, split at `MAX_FILTER_AUTHORS` |
+| `oneAuthor` | that author's write relays, then my read relays | the configured list, plus my write relays for my own events |
+| `resolveById` | hints, then my read relays, then the author's write relays, then discovery. first tier with a hit wins; ours come before the author's because they are few, already warm, and need no kind 10002 lookup to discover | hints, then the configured list |
+| `engagement` | the relays the targets were *found on*, one batch with full overlap; an opened thread adds the root author's read relays. see below | the same |
+| `publish` | my write relays. identity/replaceable (0, 3, 10002, 10063, NIP-51 lists) also the discovery relays; a tagged event also the parent's audience | the configured list + my write relays, whatever the kind |
+
+`buildRelayGroups` implements outbox `manyAuthors` and survives intact. Authors with no NIP-65
+list are not queried — we never fall back to a firehose.
+
+Two helpers keep relay choice out of the scheduler: `replaceableGroups` (others' kind 0 / 3 /
+10000 — see served first below — and in outbox mode the authors it could not route, so the
+caller queues their kind 10002) and `relayListGroups` (where kind 10002s are looked for: read
+set ∪ discovery in outbox mode, discovery otherwise).
+
+**Served first** (outbox mode). An author's notes are usually found on one or two of the six
+relays they declare; asking all six for a profile, for every author ever seen, was more
+requests than the feed. So a profile, follow count or mute list is asked first at the relays
+that already served that author's notes — at most three, the ones that returned the most,
+from the store's `foundOn` — and only there to begin with. If every one of them answers and
+the author's data is still missing, the rest of their write list gets one ask (`widen`). A
+relay that stays silent is a retry, not a miss. The other modes have one read set and none of
+this applies.
+
+Relay URLs are canonicalised here, once, on their way in (`canonicalRelayUrl`): host case, default
+port and the empty path are normalised, a path and a query are kept, anything that is not a
+websocket URL is dropped. In 787 real relay lists, 1210 distinct write URLs as written were 963
+relays — a quarter of the "relays" were the same relay spelled twice, and each spelling would
+otherwise be its own connection, its own request and its own line in the status bar.
+
+Routing is pure and table-tested per mode. No hook, no context, no network.
 
 ## Transport
 
@@ -149,6 +186,12 @@ That creates a privacy obligation warm connections did not have before. **A sock
 challenge is bound to the identity that signed it.** Reusing one after an account switch would let
 the relay link the two accounts, so every signer change drops the authenticated connections.
 Sockets that never authenticated carry no identity and stay warm.
+
+**Preemption.** A REQ may declare itself `preemptible`. When the pool is full and a connection
+is needed, the least recently used connection whose every subscription is preemptible is closed
+and its callers told `preempted`; they treat the answer as incomplete and ask again. Background
+sweeps use it, so completeness never costs an avatar its slot. An idle connection is still
+preferred over cutting anything off, and a REQ that did not offer is never cut.
 
 The egress log, per-event route stamping and the Tor/direct decision all stay where they are.
 
@@ -225,9 +268,11 @@ file and would describe who you follow and when you read.
 Write-behind: flush on a short timer or an event-count threshold, never on the ingest path.
 
 Hydration on boot loads all replaceable and addressable records (profiles and relay lists — small,
-and the highest value per byte for cold start) plus the most recently written regular events.
-Restore uses the replaceable conflict rule, so a live fetch that already won is not overwritten.
-The feed seeds its first page from the store and polls for anything newer.
+and the highest value per byte for cold start) plus the regular events: the feed's newest by
+`created_at` — read from the decoded body in memory, never from an index — not whatever a deep
+scroll wrote last. Restore uses the replaceable conflict rule, so a live fetch that already won is
+not overwritten. The feed seeds its first page from the store the moment disk is ready and polls
+for anything newer.
 
 **Encryption seam.** README plans an encrypted local cache. `encode`/`decode` sit on the record
 boundary from the first commit — identity functions today, both already async because WebCrypto
@@ -238,22 +283,24 @@ plaintext until that codec is real; it never leaves the device, but a shared mac
 
 The hard problem, and the reason the feed currently cannot paginate.
 
-The rule: **render sealed pages, never a live-sorted list.** A page, once shown, is never
-re-sorted. Nothing is ever inserted into the middle of what the reader is looking at.
+The rule: **a page is a window of time, shown in time order, and it only ever grows.** The
+window and the order are fixed when the page seals; a note that arrives afterwards slots in
+between its time neighbours rather than moving anything.
 
 ### Sealing a page
 
-A page fetch fans out to the relay plan with `until = cursor, limit = N` and waits for whichever
-comes first:
+A page fetch asks every relay in the plan with `until = cursor, limit = N`, and waits for the
+first wave — whichever comes first:
 
-- every relay in the plan has sent EOSE
-- the deadline expires (short on clearnet, generous on Tor)
+- every relay in the first wave has sent EOSE
+- the wave's window closes (see § Outbox waves)
 
-Then the returned events are sorted together across all relays, the completeness watermark is
-computed, and the page is sealed and appended.
+Then the returned events are sorted together across the answering relays, the completeness
+watermark is computed over them, and the page is sealed and appended. Everyone else keeps
+answering into the page after it is on screen.
 
-Sorting across all relays before showing anything is what prevents the "wall of one author's
-backlog" clustering that per-relay progressive rendering produces.
+Sorting across the answering relays before showing anything is what prevents the "wall of one
+author's backlog" clustering that per-relay progressive rendering produces.
 
 ### The completeness watermark
 
@@ -286,15 +333,16 @@ exhausted, all relays timed out, a single relay responding, duplicate events acr
 ### Forward pagination
 
 No long-lived subscriptions. Because connections are warm and REQs are multiplexed, polling is
-cheap: a background tick issues one `{authors, kinds, since: ceiling}` per relay group — frequent on
-clearnet, slow on Tor.
+cheap: a background tick issues one `{authors, kinds, since: ceiling}` per relay in the poll
+plan (below) — frequent on clearnet, slow on Tor.
 
 Results ingest into the store. Anything newer than `ceiling` goes into a pending buffer, which drives
 a `show N new notes` control. Nothing enters the DOM until the user clicks it.
 
-On insert: capture `scrollHeight` before, then `scrollTop += (newHeight - oldHeight)` after. The
-viewport stays fixed on the note being read and new material stacks above, so the user scrolls up
-to reach it.
+On any insertion above the viewport — buffered notes accepted, or a late arrival filling a page
+in — the first visible note is pinned: its offset is measured before and the page scrolled by
+the distance it moved after. The viewport stays fixed on the note being read and new material
+stacks above, so the user scrolls up to reach it.
 
 If the app has been backgrounded long enough that `since` would return more than a page, discard the
 delta and re-seal from the top instead of trying to stitch.
@@ -319,6 +367,61 @@ interface FeedState {
 ```
 
 Paging forward is gated on hydration — see the hydration barrier below.
+
+### Outbox waves
+
+An outbox feed can name hundreds of relays — a thousand is normal for a few hundred follows —
+and a note the reader never hears about is the one failure a feed cannot explain away. So every
+relay is reached; but reading all thousand in full on every page is a firehose (a thousand REQs
+and tens of thousands of events, per page), and asking them all *at once* held every connection
+the pool had. The rule now: **everyone is reached; a relay is read in full once it has shown it
+carries the feed; the ranking only decides who goes first.**
+
+- **Ranked** (`rank.ts`). Relays that have served this feed before come first, by how *recently*
+  — the `created_at` of the newest event each one served, from the store's `foundOn`. Fresh beats
+  big: a long-form relay that once returned full pages must not outrank the relay that served
+  the last hour's notes. Recency ties fall back to author coverage. Then relays never asked, by
+  coverage. Last, the relays that were asked and answered nothing: most declared write relays
+  never carry a post.
+- **The first wave makes the page.** At most `WAVE` (12) relays and never more than the pool's
+  connection budget — the ones past it would wait for a slot until the wave had sealed. The
+  wave runs in the caller's lane; its window closes `pageWaitMs` after the *last* REQ was sent
+  (so a job that waited for a slot still gets its whole window), never later than twice the
+  wait from the wave's start; nobody answering at all earns the full double window. The page
+  seals on what the wave returned and is shown at once.
+- **Read or checked.** A relay that has served this feed — any event of it, ever, per the
+  store's `foundOn` — is read in full (`PAGE_LIMIT`) on every page and poll. One that never
+  has is *checked*: `PROBE_LIMIT` (5) events, at most once every `PROBE_EVERY_MS` (30 min). A
+  check that comes back full is promoted to a full read at once, and from then on the relay is
+  read like any other. So the first sweep reaches every relay once, cheaply; later sweeps read
+  only the ones that carry anything, and re-look at the rest from time to time so a feed that
+  starts posting somewhere new is found.
+- **Everyone else fills in.** The rest of the ranking runs in the background, preemptible, and
+  reports as it lands. A note inside a shown page's window slots in by time; a newer one joins
+  the new-notes buffer; under a short last page, older ones extend it in order until it is a
+  full page, and past that they wait for the next one. Late answers land in bursts, so one
+  reconcile pass runs per burst (`RECONCILE_MS`).
+- **Cut off, asked again.** A relay that never sent EOSE — preempted, or too slow — is asked
+  `REASKS` (2) more times for the same window, then left to the next one. A relay that
+  *refused* — CLOSED the REQ, demanded auth, could not be reached — is not asked again:
+  that buys nothing.
+
+Notes arriving under the last page un-prove the end: `exhausted` clears until they stop. Polls
+follow the same read-or-check rule, `PAGE_LIMIT + 1` per relay: a gap wider than a page must
+come back as visibly wider, or it would be stitched with a hole.
+
+**Ordering rules that the pages rest on.**
+
+- Order is time, everywhere. A page's window is `{since, until}`, fixed at seal; a late note
+  lands in the first page whose window contains it, between its neighbours. Page windows are
+  contiguous by construction, so a note has exactly one place to go.
+- The cursor never becomes `-Infinity`. When every answering relay ran dry but one stayed
+  silent the end is unproven, so the next page re-asks from the oldest note on screen; a
+  re-ask that brings nothing is the end. `-Infinity` serialises as `until: null`, relays
+  ignore it, and the "next" page comes back as the newest — under everything already shown.
+- A disk seed, and anything stacked on it, is provisional: the first page the network answers
+  replaces the whole stack. Nothing newer is ever appended below a seed.
+
 
 ### FeedSpec
 
@@ -384,6 +487,12 @@ via `routing.ts` and merge into as few filters as possible. Two hundred profile 
 open thread. `prefetch` is offscreen note dependencies. `background` is feed polling and follow-list
 refresh. Lanes drain high-first with an anti-starvation guarantee so background work still
 progresses under a fast-scrolling user.
+
+**Batches never queue behind one another.** A flush dispatches its batch; a want declared
+while a batch is in flight starts its own batch at the next debounce instead of waiting out a
+15-second lane deadline. Dedupe is per want (`inflight`), never per batch. Each runner settles
+its own wants the moment it finishes — a relay hanging on a background lookup holds nobody's
+spinner.
 
 This is the generalization of what `src/net/media.ts` already does — a 4-slot queue with
 `prioritizeAsset` promoting media on viewport entry. Same idea, applied to events. Media fetches
@@ -576,18 +685,19 @@ Pure modules carry the weight, which is the point of the layering.
 
 | module | what the tests must prove |
 |---|---|
-| `routing.ts` | table-driven per intent. no-NIP-65 authors excluded; publish adds discovery only for identity kinds |
+| `routing.ts` | table-driven per intent, per mode: no-NIP-65 authors excluded in outbox; hybrid and set-relays ask the configured list for everyone and never an author's outbox; publish adds discovery only for identity kinds in outbox, and is the list + our write relays elsewhere; set-relays routes through the list even with a synced NIP-65 list; **one relay is asked once however many ways a follow spelled it**; a non-websocket url never becomes a connection |
 | `seal.ts` | watermark correctness at every boundary: exactly-limit, exhausted, timed-out, single relay, cross-relay duplicates |
 | `store.ts` | replaceable conflict rule including the id tiebreak, resolving the same way whichever relay answers first; stable snapshot identity; ingest dedupe; provenance accumulation; settle distinct from empty |
 | `slots.ts` | a lane inside its floor is always admitted; a lane may burst into unreserved capacity only; the global cap holds; a flood cannot starve `interactive` |
-| `scheduler.ts` | N wants collapse to one filter; in-flight and satisfied wants do not re-queue; a dropped want never goes out; oversized author lists split; an author with a known kind 10002 is asked at their own relays and one without falls back to ours *and* queues the relay-list lookup; another person's relay list is never sought on a discovery relay; **engagement REQs reuse open connections rather than opening new ones**. against a fake transport |
+| `scheduler.ts` | N wants collapse to one filter; in-flight and satisfied wants do not re-queue; a dropped want never goes out; oversized author lists split; an author with a known kind 10002 is asked at their own relays and one without falls back to ours *and* queues the relay-list lookup; another person's relay list is never sought on a discovery relay; **engagement REQs reuse open connections rather than opening new ones**; hybrid asks a stranger's profile on the configured list and queues no relay list; set-relays runs a private want without waiting for a NIP-65 list; **a want declared during a hung batch dispatches at once; a runner settles its own wants while a sibling on the same lane hangs**; **an author's profile is asked where their notes were already found, not their whole write list; a miss there widens to the rest once, in the same lane; a silent relay does not widen; hybrid ignores it**. against a fake transport |
 | `extract.ts` | fixtures for reply, root-only reply, quote, repost, mention, naddr, malformed tags; same want implied twice is one want |
 | `engagement.ts` | replies dedupe by id, reactions dedupe by pubkey, NIP-25 `-` counted as downvote, NIP-10 and NIP-22 children both counted, cap reported as a floor not a number |
-| `feed/engine.ts` | **invariant: a sealed page never reorders.** pagination continuity — no gaps, no duplicates across pages, including when a page is clipped short of its watermark. the cursor does not advance when no relay answered. events a relay served but nobody proved complete are held back yet still stored. relay-supplied authors the spec never asked for are dropped. pending buffer does not render until accepted; an oversized delta re-seals from the top. attempts distinguish untried from tried-empty, or a caller retrying on "no pages" spins |
-| `feed/registry.ts` | one engine per id; a changed author list drops sealed pages; the same list — in any order — keeps them, which is what survives a remount |
+| `feed/engine.ts` | **invariant: a page is time-ordered and only ever grows.** pagination continuity — no gaps, no duplicates across pages, including when a page is clipped short of its watermark. the cursor does not advance when no relay answered, and never becomes `-Infinity` — every answering relay ran dry with one silent re-asks from the oldest note on screen, and a re-ask that brings nothing is the end. events a relay served but nobody proved complete are held back yet still stored. relay-supplied authors the spec never asked for are dropped. pending buffer does not render until accepted; an oversized delta re-seals from the top. attempts distinguish untried from tried-empty, or a caller retrying on "no pages" spins. everyone is reached — the first wave makes the page and the rest follow in the background; a REQ sent late still gets its whole window; **a relay that never served anything is checked small and not again on the next page, and a full check is promoted to a full read at once**; **a late answer slots into its page by time, on the first page and later ones alike; newer notes join the buffer; a short last page extends in order**; a relay that never sent EOSE is asked again, bounded, and one that refused is not; polls follow the same rule; the configured list is asked in `MAX_FILTER_AUTHORS` slices; **a disk seed and anything stacked on it are replaced whole by the first page the network answers** |
+| `feed/rank.ts` | per relay, the newest event of the feed it served, from provenance; proven relays by recency, a recency tie on coverage, never-asked by coverage, asked-and-empty last; ties stable across runs |
+| `feed/registry.ts` | one engine per id; a changed author list, kind list or network mode drops sealed pages; the same list — in any order — keeps them, which is what survives a remount |
 | `persist/codec.ts` | identity round-trips; `setCodec` is what both write and read go through |
-| `persist/persist.ts` | ingest does not touch disk; timer and count thresholds flush; settle-only entities are not written; replaceable/addressable land in their own stores; a fresh store hydrates events and provenance; replaceables load in full, regular events only the recent window; a live newer event wins over a disk older one; clearing memory drops pending writes; `wipe()` empties disk |
-| transport | many REQs multiplex over one socket; idle close; degraded backoff; AUTH still works |
+| `persist/persist.ts` | ingest does not touch disk; timer and count thresholds flush; settle-only entities are not written; replaceable/addressable land in their own stores; a fresh store hydrates events and provenance; replaceables load in full, regular events only the recent window — **the feed's newest by `created_at`, not the last ones a deep scroll wrote**; a live newer event wins over a disk older one; clearing memory drops pending writes; `wipe()` empties disk |
+| transport | many REQs multiplex over one socket; idle close; degraded backoff; AUTH still works; **a full pool cuts off a preemptible REQ before a pinned one, prefers an idle connection over either, and never cuts a REQ that did not offer** |
 
 The suite blocks real egress — a `WebSocket` constructor in a test throws. Live relays are reached
 only by `*.live.test.ts` under `npm run test:live`, which is excluded from `npm test`. Those are
@@ -639,6 +749,12 @@ code is deleted in the same phase that replaces it.
    Expanding a child is another want. Profile notes, following, and follower sample are
    scheduler wants; `src/hooks/useProfile.ts` and the last Nostr `useQuery` surfaces are gone.
    TanStack Query remains only for mutations.
+8. **Network modes and outbox waves.** ✅ `NetworkMode` in `RoutingContext`, every intent
+   table-tested per mode; relay grouping moved into `routing.ts` (`replaceableGroups`,
+   `relayListGroups`); the scheduler runs batches concurrently and settles per runner;
+   `feed/rank.ts` orders relays by how recently they served the feed; the engine asks everyone,
+   shows the page on the first wave and fills it in from the rest; the pool preempts background
+   REQs. The settings network panel has the mode selector.
 
 ### Provider placement
 
